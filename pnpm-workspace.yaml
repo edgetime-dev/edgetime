@@ -3,7 +3,7 @@ packages:
   - examples/*
 catalogMode: strict
 catalog:
-  jose: 6.2.18
+  jose: 6.3.0
   typescript: 7.0.2
   "@types/node": 24.19.4
   "@biomejs/biome": 2.6.9

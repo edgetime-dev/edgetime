@@ -28,8 +28,8 @@ catalogs:
       specifier: 0.28.2
       version: 0.28.2
     jose:
-      specifier: 6.2.18
-      version: 6.2.18
+      specifier: 6.3.0
+      version: 6.3.0
     typescript:
       specifier: 7.0.2
       version: 7.0.2
@@ -101,7 +101,7 @@ importers:
         version: 1.0.0-rc.6(@types/node@24.19.4)
       jose:
         specifier: 'catalog:'
-        version: 6.2.18
+        version: 6.3.0
       vite:
         specifier: 'catalog:'
         version: 8.4.0(@types/node@24.19.4)(esbuild@0.28.2)
@@ -141,7 +141,7 @@ importers:
         version: 24.19.4
       jose:
         specifier: 'catalog:'
-        version: 6.2.18
+        version: 6.3.0
 
   packages/auth:
     dependencies:
@@ -153,7 +153,7 @@ importers:
         version: link:../router
       jose:
         specifier: 'catalog:'
-        version: 6.2.18
+        version: 6.3.0
 
   packages/cloudflare:
     dependencies:
@@ -1036,8 +1036,8 @@ packages:
     engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
     os: [darwin]
 
-  jose@6.2.18:
-    resolution: {integrity: sha512-doV4thUwgkrycJH4yLeqwTGIIZphHl+pk7CPReuMIhYhncmgzdko85MaCG4YQFTxqMFr1/oEH32tZuKKovcDEg==}
+  jose@6.3.0:
+    resolution: {integrity: sha512-LlJZRLi7aBKfJWPFaikQ28HrxWWDU6a0j6zW0L/N+4rpZ5zdTWuf6QlBwGlsJufZuh/rajqt1Hx4JIZ6LaSqFg==}
 
   kleur@4.1.5:
     resolution: {integrity: sha512-o+NO+8WrRiQEE4/7nwRJhN1HWpVmJm511pBHUxPLtp0BUISzlBplORYSmTclCnJvQq2tKu/sgl3xVpkc7ZWuQQ==}
@@ -1928,7 +1928,7 @@ snapshots:
   fsevents@2.3.3:
     optional: true
 
-  jose@6.2.18: {}
+  jose@6.3.0: {}
 
   kleur@4.1.5: {}
 
