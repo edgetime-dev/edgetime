@@ -11,7 +11,7 @@ catalog:
   cf: 1.0.0-rc.6
   vitest: 5.1.2
   vite: 8.4.0
-  "@cloudflare/vite-plugin": 2.0.0-rc.7
+  "@cloudflare/vite-plugin": 2.0.0-rc.9
   "@cloudflare/vitest-plugin": 1.10.1
   "@cloudflare/workers-types": 5.20261129.1
 # A version must have been published for three days before it is installed, so a compromised
