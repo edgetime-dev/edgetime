@@ -86,6 +86,13 @@ test('server limits and drain timeouts are checked when they are set', async () 
     assert.throws(() => serve(handler, { env: {}, headersTimeout: bad }), RangeError);
   }
   assert.throws(() => serve(handler, { env: {}, maxHeaderSize: 10 }), RangeError);
+  for (const bad of [-1, 1.5, Number.NaN]) {
+    assert.throws(() => serve(handler, { env: {}, socketTimeout: bad }), RangeError);
+    assert.throws(() => serve(handler, { env: {}, maxConnections: bad }), RangeError);
+    assert.throws(() => createListener(handler, { env: {}, backgroundTimeout: bad }), RangeError);
+  }
+  assert.throws(() => serve(handler, { env: {}, maxConnections: 0 }), RangeError);
+  assert.throws(() => createListener(handler, { env: {}, backgroundTimeout: 0 }), RangeError);
   await assert.rejects(async () => createListener(handler, { env: {} }).drain(0), RangeError);
   assert.equal(await createListener(handler, { env: {} }).drain(10), true);
 
@@ -97,7 +104,11 @@ test('server limits and drain timeouts are checked when they are set', async () 
     headersTimeout: 500,
     keepAliveTimeout: 250,
     maxHeaderSize: 8192,
+    socketTimeout: 2000,
+    maxConnections: 50,
   });
+  assert.equal(server.timeout, 2000);
+  assert.equal(server.maxConnections, 50);
   assert.equal(server.requestTimeout, 1000);
   assert.equal(server.headersTimeout, 500);
   assert.equal(server.keepAliveTimeout, 250);
@@ -131,4 +142,39 @@ test('detached drain calls wait independently for background work', async () => 
     finish();
     server.close();
   }
+});
+
+test('a connection that goes quiet is closed after socketTimeout', async () => {
+  const server = await serve(() => new Promise<Response>(() => {}), {
+    env: {},
+    port: 0,
+    hostname: '127.0.0.1',
+    socketTimeout: 100,
+  });
+  const { port } = server.address() as { port: number };
+  const started = Date.now();
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/`));
+  assert.ok(Date.now() - started < 5000);
+  await server.shutdown({ timeout: 100 });
+});
+
+test('background work past backgroundTimeout is reported and no longer waited for', async () => {
+  const errors: unknown[] = [];
+  const listener = createListener(
+    (_request, _env, ctx) => {
+      ctx.waitUntil(new Promise(() => {}));
+      ctx.waitUntil(Promise.resolve('done'));
+      return new Response('ok');
+    },
+    { env: {}, backgroundTimeout: 50, onError: (error) => errors.push(error) },
+  );
+  const server = createServer(listener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  assert.equal(await (await fetch(`http://127.0.0.1:${port}/`)).text(), 'ok');
+  assert.equal(await listener.drain(2000), true);
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0]), /did not finish in 50 ms/);
+  server.closeAllConnections();
+  await new Promise((resolve) => server.close(resolve));
 });

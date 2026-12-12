@@ -27,6 +27,37 @@ const invoice = await retry(() => billing.fetchInvoice(id), {
 | `timeout` | none | Milliseconds each attempt may take. A slower attempt fails with `TimeoutError`, which is retried like any other failure, and the signal passed to it is aborted. |
 | `sleep` | timer | Replaces the timer, for tests. |
 
+## `circuitBreaker(options?)`
+
+Stops calling a dependency that keeps failing, so callers fail at once instead of each waiting
+out a timeout. After `failures` failures in a row the circuit opens and `run()` throws a
+`CircuitOpenError` without making the call; its `retryAfter` is the milliseconds until a trial.
+Once `resetAfter` has passed, one trial call is let through. If it succeeds the circuit closes,
+and if it fails the circuit opens again.
+
+```ts
+import { circuitBreaker, CircuitOpenError, retry } from '@edgetime/resilience';
+
+const billing = circuitBreaker({
+  isFailure: (error) => !(error instanceof UpstreamError && error.status < 500),
+  onStateChange: (state) => log.warn('billing circuit', { state }),
+});
+
+const invoice = await billing.run(() => retry(() => client.fetchInvoice(id)));
+```
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `failures` | `5` | Failures in a row that open the circuit. |
+| `resetAfter` | `30000` | Milliseconds the circuit stays open before a trial. A trial that has not settled after this long is given up on, and the next call becomes the trial. |
+| `isFailure` | every failure | Return `false` for a failure that does not say the dependency is unwell, such as a "not found"; it counts as an answer. Anything else, a throw included, counts as a failure. |
+| `onStateChange` | none | Called with `'open'`, `'half-open'` or `'closed'`. If it throws, the breaker carries on. |
+| `now` | `Date.now` | Replaces the clock, for tests. |
+
+The count lives in the breaker, so create one per dependency and keep it: at module scope, or with
+`perEnv` when it depends on bindings. It is per process or isolate and is not shared between
+instances. `breaker.state` reads the current state.
+
 ## `firstAvailable(sources, options?)`
 
 Reads from each source in order and returns the first value that is not `null` or `undefined`. A

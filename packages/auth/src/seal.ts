@@ -27,6 +27,26 @@ const SECRET_REUSE_MS = 60_000;
  */
 const resolved = new WeakMap<object, { value: string; until: number }>();
 
+/** How long a `get()` has to answer. A secret store that hangs must not hang every request. */
+const SECRET_READ_MS = 5000;
+
+/** The secret a `get()` resolves to, or a rejection when it throws or takes too long. */
+async function read(key: { get(): Promise<string> }): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Secret was not read within ${SECRET_READ_MS} ms`)),
+      SECRET_READ_MS,
+    );
+  });
+  try {
+    // Called inside the promise chain, so a `get()` that throws synchronously is a rejection.
+    return await Promise.race([Promise.resolve().then(() => key.get()), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function assertLength(value: unknown): asserts value is string {
   // A floor, not a target: 32 random bytes are 43 characters in base64 and 64 in hex.
   if (typeof value !== 'string' || value.length < 32) {
@@ -37,6 +57,7 @@ function assertLength(value: unknown): asserts value is string {
 /**
  * The secret behind a key. One read through `get()` is reused for up to a minute, so a seal or
  * session does not call the secret store every time; a rotated secret is picked up within that.
+ * A `get()` that does not answer within five seconds fails the call.
  */
 export async function resolveSecret(key: SealKey): Promise<string> {
   if (typeof key === 'string') {
@@ -46,7 +67,7 @@ export async function resolveSecret(key: SealKey): Promise<string> {
   const known = resolved.get(key);
   const now = Date.now();
   if (known && now < known.until) return known.value;
-  const value = await key.get();
+  const value = await read(key);
   assertLength(value);
   resolved.set(key, { value, until: now + SECRET_REUSE_MS });
   return value;

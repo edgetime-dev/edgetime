@@ -48,14 +48,25 @@ outage at the issuer does not tell clients their tokens are bad. Creating a veri
 | `maxTokenLength` | `8192` | Longer tokens are refused before parsing. |
 | `maxTokenAge` | none | The oldest token accepted, from its `iat`: seconds, or a duration such as `'1h'` or `'30 minutes'`. When set, `iat` is required. A value jose would not understand throws when the verifier is built. |
 
-`jwtAuth({ verifier, token?, challenge?, subject? })` reads the token from `Authorization: Bearer`
+`jwtAuth({ verifier, token?, challenge?, subject?, revoked? })` reads the token from `Authorization: Bearer`
 (or from `token(c)`), verifies it and stores `{ subject, scopes, claims }` as the `auth` var. A
 missing or invalid token gets `401` with a `WWW-Authenticate` challenge. The subject is the `sub`
 claim unless `subject(claims)` picks another; an empty one is refused.
 
+`revoked(claims, c)` is asked, once a token has verified, whether it has been revoked since,
+usually by looking up its `jti` or subject in a store. It may be async. Only `false` lets the
+request through; any other answer is a `401`.
+
+```ts
+jwtAuth<App>({
+  verifier: (c) => verifier(c.env),
+  revoked: async (claims, c) => (await c.env.REVOKED.get(String(claims.jti))) !== null,
+});
+```
+
 Its callbacks fail closed. A `token` or `subject` function that throws answers `401`, and a
-`verifier` function that throws or returns no verifier answers `503`, unless the callback threw
-an `HttpError` of its own.
+`verifier` function that throws or returns no verifier, or a `revoked` check that throws, answers
+`503`, unless the callback threw an `HttpError` of its own.
 
 A JWT or session token is accepted in one spelling only. A copy that differs just in the unused
 trailing bits of a base64url part is refused, so tokens can safely be compared or revoked by
@@ -94,7 +105,8 @@ A key is a string or anything with `get(): Promise<string>`, such as a secret-st
 rotate, deploy the new key and pass the old one in the `previous` list until its seals expire.
 A secret read through `get()` is reused for up to a minute, per key object, by seals and sessions
 alike; a changed secret is picked up within that minute. A read that fails or returns fewer than
-32 characters is not remembered.
+32 characters is not remembered. A `get()` that does not answer within five seconds fails the
+call, so a secret store that hangs cannot hang every request.
 
 ## Sessions
 

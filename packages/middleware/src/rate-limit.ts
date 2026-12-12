@@ -86,10 +86,15 @@ export interface EnforceRateLimitOptions {
 }
 
 const DEFAULT_TIMEOUT = 1000;
+/**
+ * Half of {@link DEFAULT_TIMEOUT}: a route gives the whole limiter its own timeout, so the
+ * primary has to be given up on while there is still time left to ask the fallback.
+ */
+const DEFAULT_FALLBACK_TIMEOUT = 500;
 const MAX_TIMEOUT = 60_000;
 
-function timeoutMs(value: number | undefined): number {
-  if (value === undefined) return DEFAULT_TIMEOUT;
+function timeoutMs(value: number | undefined, preset = DEFAULT_TIMEOUT): number {
+  if (value === undefined) return preset;
   if (!(value > 0) || !(value <= MAX_TIMEOUT)) {
     throw new RangeError(`Rate-limit timeout must be more than 0 and at most ${MAX_TIMEOUT} ms`);
   }
@@ -133,7 +138,11 @@ async function limitWithin(
 }
 
 export interface FallbackOptions {
-  /** Milliseconds `primary` has to answer before `fallback` is asked. Defaults to 1000. */
+  /**
+   * Milliseconds `primary` has to answer before `fallback` is asked. Defaults to 500. Keep it
+   * below the `timeout` of the route that uses the limiter, which covers both: at or above it,
+   * the route gives up before the fallback is asked.
+   */
   timeout?: number;
   /** Told each time `primary` fails. A callback that throws is ignored. */
   onError?: (error: unknown) => void;
@@ -153,7 +162,7 @@ export function withFallback(
   if (typeof primary?.limit !== 'function' || typeof fallback?.limit !== 'function') {
     throw new TypeError('withFallback needs two rate limiters');
   }
-  const ms = timeoutMs(options.timeout);
+  const ms = timeoutMs(options.timeout, DEFAULT_FALLBACK_TIMEOUT);
   const { onError } = options;
   if (onError !== undefined && typeof onError !== 'function') {
     throw new TypeError('withFallback onError must be a function');
@@ -262,6 +271,86 @@ export function clientAddress(request: Request, header: string): string | undefi
   return request.headers.get(header) || undefined;
 }
 
+/** A dotted IPv4 address as its four octets, or `undefined` when the text is not one. */
+function ipv4Octets(text: string): number[] | undefined {
+  const parts = text.split('.');
+  if (parts.length !== 4) return undefined;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part) || Number(part) > 255) return undefined;
+    octets.push(Number(part));
+  }
+  return octets;
+}
+
+/** The eight 16-bit groups of an IPv6 address, or `undefined` when the text is not one. */
+function ipv6Groups(text: string): number[] | undefined {
+  const halves = text.split('::');
+  if (halves.length > 2) return undefined;
+  const groups = (half: string, last: boolean): number[] | undefined => {
+    const out: number[] = [];
+    if (half === '') return out;
+    const parts = half.split(':');
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      // The last 32 bits may be written as an IPv4 address.
+      if (last && i === parts.length - 1 && part.includes('.')) {
+        const octets = ipv4Octets(part);
+        if (!octets) return undefined;
+        out.push(octets[0]! * 256 + octets[1]!, octets[2]! * 256 + octets[3]!);
+      } else if (/^[0-9A-Fa-f]{1,4}$/.test(part)) {
+        out.push(Number.parseInt(part, 16));
+      } else {
+        return undefined;
+      }
+    }
+    return out;
+  };
+  const head = groups(halves[0]!, halves.length === 1);
+  if (!head) return undefined;
+  if (halves.length === 1) return head.length === 8 ? head : undefined;
+  const tail = groups(halves[1]!, true);
+  // `::` stands for at least one group of zeros.
+  if (!tail || head.length + tail.length > 7) return undefined;
+  return [...head, ...new Array<number>(8 - head.length - tail.length).fill(0), ...tail];
+}
+
+/** The longest an address is as text: an IPv6 address that ends in an IPv4 one. */
+const MAX_ADDRESS_LENGTH = 45;
+
+/**
+ * The key to count a client's address by. An IPv4 address is its own key. An IPv6 address is cut
+ * to its first `ipv6Bits` bits, 64 by default: a single subscriber is usually handed that whole
+ * range, and could otherwise use a new address, and so a new count, for every request. An
+ * IPv4-mapped IPv6 address (`::ffff:192.0.2.1`) counts as the IPv4 address it carries. Text that
+ * is not an address is returned as it is.
+ *
+ * ```ts
+ * key: (c) => {
+ *   const address = clientAddress(c.req, 'x-real-ip');
+ *   return address && addressKey(address);
+ * }
+ * ```
+ */
+export function addressKey(address: string, ipv6Bits = 64): string {
+  if (typeof address !== 'string') throw new TypeError('addressKey takes an address as text');
+  if (!Number.isInteger(ipv6Bits) || ipv6Bits < 1 || ipv6Bits > 128) {
+    throw new RangeError('ipv6Bits must be a whole number from 1 to 128');
+  }
+  if (address.length > MAX_ADDRESS_LENGTH || !address.includes(':')) return address;
+  const groups = ipv6Groups(address);
+  if (!groups) return address;
+  if (groups[5] === 0xffff && groups.slice(0, 5).every((group) => group === 0)) {
+    return `${groups[6]! >> 8}.${groups[6]! & 255}.${groups[7]! >> 8}.${groups[7]! & 255}`;
+  }
+  const kept: string[] = [];
+  for (let bits = ipv6Bits, i = 0; bits > 0; bits -= 16, i++) {
+    const mask = bits >= 16 ? 0xffff : (0xffff << (16 - bits)) & 0xffff;
+    kept.push((groups[i]! & mask).toString(16));
+  }
+  return `${kept.join(':')}${kept.length < 8 ? '::' : ''}/${ipv6Bits}`;
+}
+
 /** Answers 429 with `Retry-After` once the limiter refuses a key. */
 export function rateLimit<T extends AppTypes = AppTypes>(
   options: RateLimitOptions<T>,
@@ -360,13 +449,16 @@ export function memoryRateLimiter(options: MemoryRateLimiterOptions): RateLimite
   };
   const windowMs = options.period * 1000;
   const windows = new Map<string, { start: number; count: number }>();
-  const sweep = (time: number): void => {
-    for (const [key, window] of windows) {
-      if (time - window.start >= windowMs) windows.delete(key);
-    }
-  };
   let lastSweep = now();
   let overflow: { start: number; count: number } | undefined;
+  // Windows are kept in the order they started, so the expired ones come first and the walk
+  // ends at the first live one. A full limiter then costs a new key one look, not one per key.
+  const sweep = (time: number): void => {
+    for (const [k, w] of windows) {
+      if (time - w.start < windowMs) break;
+      windows.delete(k);
+    }
+  };
   return {
     limit({ key: name }) {
       // A long key is cut, so the keys held are bounded in size as well as in number.
@@ -378,9 +470,7 @@ export function memoryRateLimiter(options: MemoryRateLimiterOptions): RateLimite
       }
       let window = windows.get(key);
       if (!window || time - window.start >= windowMs) {
-        if (!window && windows.size >= maxKeys) {
-          sweep(time);
-        }
+        if (!window && windows.size >= maxKeys) sweep(time);
         if (!window && windows.size >= maxKeys) {
           // Evicting a live window would reset its count, so a caller cycling through keys could
           // clear anyone's limit. New keys share one overflow window until room frees up.

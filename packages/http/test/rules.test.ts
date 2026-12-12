@@ -99,3 +99,22 @@ test('sizes and limits must be real numbers', async () => {
     );
   }
 });
+
+test('the error handler shapes a foreign error without recording another stack trace', () => {
+  const handle = errorHandler();
+  const limit = Error.stackTraceLimit;
+  const original = Object.assign(new Error('nope'), { status: 404 });
+  let reported: unknown;
+  const response = errorHandler({
+    unexpectedStatus: 503,
+    report: (error) => {
+      reported = error;
+    },
+  })(new Error('boom'), undefined);
+  assert.equal(handle(original, undefined).status, 404);
+  assert.equal(response.status, 503);
+  // The original, with its trace, is what gets reported; the limit is as it was.
+  assert.match((reported as Error).stack ?? '', /boom\n\s+at /);
+  assert.equal(Error.stackTraceLimit, limit);
+  assert.match(new Error('after').stack ?? '', /after\n\s+at /);
+});

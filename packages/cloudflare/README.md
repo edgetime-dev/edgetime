@@ -53,9 +53,11 @@ string; anything else throws. With
 `staleWhileRevalidate` (seconds, 0 by default) keeps an entry for that long after `ttl`. During
 that time a request gets the expired value at once and a fresh one is loaded and stored through
 `waitUntil`; without `waitUntil` the request loads it in line. If that load fails, the expired
-value is returned instead of the error. Requests are not merged: each that finds the entry
-expired starts its own load, as each miss does, because a Worker cannot safely wait on work
-started by another request.
+value is returned instead of the error. A Worker cannot safely wait on work started by another
+request, so each miss starts its own load. An expired entry is reloaded by one request at a time
+where `waitUntil` is given: the request that starts the reload marks the entry fresh for up to
+ten seconds, and the requests that arrive meanwhile serve it as it is. A reload that fails or
+takes longer is started again by the first request after that.
 
 ## Turnstile
 

@@ -299,3 +299,65 @@ test('cached serves a stale entry while it reloads, and instead of a failing loa
     await assert.rejects(cached({ ...options, staleWhileRevalidate: bad }, load), RangeError);
   }
 });
+
+test('a stale entry is reloaded by one request at a time', async (t) => {
+  const store = new Map<string, Response>();
+  const cache: ResponseCache = {
+    match: async (key) => store.get(key)?.clone(),
+    put: async (key, response) => void store.set(key, response),
+  };
+  let now = 1_000_000;
+  t.mock.method(Date, 'now', () => now);
+  let loads = 0;
+  let release: (() => void) | undefined;
+  let failing = false;
+  const load = async () => {
+    const n = ++loads;
+    await new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (failing) throw new Error('origin down');
+    return { n };
+  };
+  const pending: Promise<unknown>[] = [];
+  const options = {
+    cache,
+    key: 'profile/v1/2',
+    ttl: 60,
+    staleWhileRevalidate: 30,
+    waitUntil: (p: Promise<unknown>) => void pending.push(p),
+  };
+  const first = cached(options, load);
+  await new Promise((resolve) => setImmediate(resolve));
+  release?.();
+  assert.deepEqual(await first, { n: 1 });
+  await Promise.all(pending.splice(0));
+
+  // Three requests find it expired; only the first starts a load.
+  now += 70_000;
+  for (let i = 0; i < 3; i++) assert.deepEqual(await cached(options, load), { n: 1 });
+  assert.equal(loads, 2);
+  // The mark keeps the entry in the cache no longer than it would have stayed.
+  assert.equal([...store.values()][0]?.headers.get('cache-control'), 'max-age=20');
+  release?.();
+  await Promise.all(pending.splice(0));
+  assert.deepEqual(await cached(options, load), { n: 2 });
+  assert.equal([...store.values()][0]?.headers.get('cache-control'), 'max-age=90');
+
+  // A reload that fails is tried again once the mark has run out, and not before.
+  now += 70_000;
+  failing = true;
+  assert.deepEqual(await cached(options, load), { n: 2 });
+  release?.();
+  await Promise.all(pending.splice(0));
+  now += 5000;
+  assert.deepEqual(await cached(options, load), { n: 2 });
+  assert.equal(loads, 3);
+  now += 6000;
+  failing = false;
+  assert.deepEqual(await cached(options, load), { n: 2 });
+  assert.equal(loads, 4);
+  release?.();
+  await Promise.all(pending.splice(0));
+  assert.deepEqual(await cached(options, load), { n: 4 });
+});

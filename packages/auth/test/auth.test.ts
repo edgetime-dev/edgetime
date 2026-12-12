@@ -346,3 +346,67 @@ test('the session size limit counts the cookie name', async () => {
   assert.ok((await short.seal(data)).length <= 4096);
   await assert.rejects(long.seal(data), RangeError);
 });
+
+test('jwtAuth asks whether a verified token has been revoked, and fails closed', async () => {
+  const verify = createJwtVerifier({
+    keys: { secret: SECRET },
+    issuer: 'https://issuer.test',
+    audience: 'api',
+  });
+  type App = { vars: { auth: AuthInfo } };
+  const asked: unknown[] = [];
+  const build = (revoked: (claims: { jti?: string }) => unknown) =>
+    new Router<App>()
+      .use(
+        jwtAuth<App>({
+          verifier: () => verify,
+          revoked: (claims) => {
+            asked.push(claims.jti);
+            return revoked(claims) as boolean;
+          },
+        }),
+      )
+      .get('/me', (c) => c.text(c.get('auth').subject))
+      .onError(errorHandler());
+  const status = async (app: Router<App>, token: string) =>
+    (
+      await app.fetch(
+        new Request('https://x.test/me', { headers: { authorization: `Bearer ${token}` } }),
+      )
+    ).status;
+  const good = await sign({ sub: 'u1', jti: 'keep' });
+  const gone = await sign({ sub: 'u1', jti: 'gone' });
+
+  const listed = build(async (claims) => claims.jti === 'gone');
+  assert.equal(await status(listed, good), 200);
+  assert.equal(await status(listed, gone), 401);
+  // Only a plain `false` lets a token through.
+  assert.equal(
+    await status(
+      build(() => undefined),
+      good,
+    ),
+    401,
+  );
+  assert.equal(
+    await status(
+      build(() => 0),
+      good,
+    ),
+    401,
+  );
+  // A check that fails leaves the token unjudged.
+  const down = build(() => {
+    throw new Error('store down');
+  });
+  assert.equal(await status(down, good), 503);
+  const refusing = build(() => {
+    throw new HttpError(403);
+  });
+  assert.equal(await status(refusing, good), 403);
+  // A token that does not verify is never looked up.
+  asked.length = 0;
+  assert.equal(await status(listed, `${good.slice(0, -2)}xx`), 401);
+  assert.deepEqual(asked, []);
+  assert.throws(() => jwtAuth({ verifier: () => verify, revoked: 'no' as never }), TypeError);
+});

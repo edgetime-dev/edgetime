@@ -77,6 +77,7 @@ interface Registered {
 }
 
 const SLASH = 47;
+const DOT = 46;
 const QUERY = 63;
 const HASH = 35;
 
@@ -119,8 +120,9 @@ export function authorityStart(url: string): number {
 }
 
 /**
- * Extracts the path from a URL without allocating a `URL`. It is meant for `request.url`, which
- * the runtime has already normalised; it does not validate or normalise arbitrary input.
+ * Extracts the path from a URL without allocating a `URL`. It is meant for `request.url`; it does
+ * not validate or normalise arbitrary input. Most runtimes have resolved `.` and `..` segments by
+ * then, but not all do, so the router refuses a path that still has one.
  */
 export function pathOf(url: string): string {
   const authority = authorityStart(url);
@@ -242,6 +244,21 @@ export function normalizePath(path: string): string {
   return out + path.slice(from);
 }
 
+/**
+ * Whether a path still has a `.` or `..` segment. A URL parser resolves them, so a path that
+ * reaches the router with one came from a runtime that passes the request target through as
+ * sent. Matching it segment by segment would let `/public/../admin` pass for a path under
+ * `/public`, so it matches nothing.
+ */
+function hasDotSegment(path: string): boolean {
+  for (let i = path.indexOf('/.'); i !== -1; i = path.indexOf('/.', i + 1)) {
+    let end = i + 2;
+    if (path.charCodeAt(end) === DOT) end++;
+    if (end === path.length || path.charCodeAt(end) === SLASH) return true;
+  }
+  return false;
+}
+
 function decode(value: string): string {
   if (!value.includes('%')) return value;
   try {
@@ -252,11 +269,14 @@ function decode(value: string): string {
 }
 
 /**
- * Whether a decoded parameter could step outside the place it names when used as a file or
- * storage key: an encoded `/` in a `:name`, a `.` or `..` segment, a backslash or a NUL.
+ * Whether a parameter could step outside the place it names when used as a file or storage key:
+ * a backslash or a NUL, and, in a value that decoding changed, an encoded `/` in a `:name` or a
+ * `.` or `..` segment. A value that needed no decoding cannot hold the last two: a `/` ends a
+ * segment, and a path with a dot segment matches no route.
  */
-function unsafeParam(value: string, wildcard: boolean): boolean {
+function unsafeParam(value: string, wildcard: boolean, decoded: boolean): boolean {
   if (value.includes('\\') || value.includes('\0')) return true;
+  if (!decoded) return false;
   if (!wildcard) return value.includes('/') || value === '.' || value === '..';
   for (const segment of value.split('/')) {
     if (segment === '.' || segment === '..') return true;
@@ -546,11 +566,13 @@ export class Router<T extends AppTypes = AppTypes> {
     }
 
     // A literal route is one lookup; only a miss there pays for the walk and its bookkeeping.
-    const literal = this.#literals.get(path);
+    // A path with a dot segment is looked up nowhere, and so ends as a 404.
+    const dotted = hasDotSegment(path);
+    const literal = dotted ? undefined : this.#literals.get(path);
     let route = literal && pick(literal, method);
     let values = NO_VALUES;
     let allowed: Set<string> | undefined;
-    if (!route) {
+    if (!route && !dotted) {
       values = [];
       allowed = new Set();
       route = search(
@@ -571,8 +593,7 @@ export class Router<T extends AppTypes = AppTypes> {
           const name = route.names[i]!;
           const raw = values[i]!;
           const value = decode(raw);
-          // Only decoding can produce what the check looks for; the URL parser removes the rest.
-          if (this.#strictParams && value !== raw && unsafeParam(value, name === '*')) {
+          if (this.#strictParams && unsafeParam(value, name === '*', value !== raw)) {
             unsafe = true;
           }
           params[name] = value;

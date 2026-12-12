@@ -371,3 +371,139 @@ export async function writeAll(
   await replicas;
   return failures;
 }
+
+export type CircuitState = 'closed' | 'open' | 'half-open';
+
+/** Thrown instead of making a call while the circuit is open. */
+export class CircuitOpenError extends Error {
+  /** Milliseconds until a trial call is let through. */
+  readonly retryAfter: number;
+
+  constructor(retryAfter: number) {
+    super('Circuit is open');
+    this.name = 'CircuitOpenError';
+    this.retryAfter = retryAfter;
+  }
+}
+
+export interface CircuitBreakerOptions {
+  /** Failures in a row that open the circuit. Defaults to 5. */
+  failures?: number;
+  /**
+   * Milliseconds the circuit stays open before one trial call is let through. A trial that has
+   * not settled after this long is given up on, and the next call becomes the trial. Defaults
+   * to 30 000.
+   */
+  resetAfter?: number;
+  /**
+   * Decides whether a failure says the dependency is unwell. Return `false` for one that does
+   * not, such as a "not found": it then counts as an answer. Anything else, a throw included,
+   * counts as a failure. Defaults to counting every failure.
+   */
+  isFailure?: (error: unknown) => boolean;
+  /** Told each time the circuit changes state. A callback that throws is ignored. */
+  onStateChange?: (state: CircuitState) => void;
+  /** Replaces the clock, for tests. */
+  now?: () => number;
+}
+
+export interface CircuitBreaker {
+  /** Makes the call, or throws a {@link CircuitOpenError} without making it. */
+  run<T>(call: () => Promise<T>): Promise<T>;
+  readonly state: CircuitState;
+}
+
+/**
+ * Stops calling a dependency that keeps failing, so its callers fail at once instead of each
+ * waiting out a timeout, and the dependency gets room to recover. After `failures` failures in a
+ * row the circuit opens and calls throw a {@link CircuitOpenError}. Once `resetAfter` has passed,
+ * one trial call is let through: if it succeeds the circuit closes, and if it fails the circuit
+ * opens again.
+ *
+ * The count lives in the breaker, so create one per dependency and keep it: at module scope, or
+ * with `perEnv` when it depends on bindings. It is per process or isolate, not shared.
+ */
+export function circuitBreaker(options: CircuitBreakerOptions = {}): CircuitBreaker {
+  const threshold = options.failures ?? 5;
+  if (!Number.isInteger(threshold) || threshold < 1) {
+    throw new RangeError('Circuit failures must be a whole number, 1 or more');
+  }
+  const resetAfter = options.resetAfter ?? 30_000;
+  assertTimeout(resetAfter);
+  for (const name of ['isFailure', 'onStateChange', 'now'] as const) {
+    if (options[name] !== undefined && typeof options[name] !== 'function') {
+      throw new TypeError(`circuitBreaker ${name} must be a function`);
+    }
+  }
+  const { isFailure, onStateChange } = options;
+  const clock = options.now ?? Date.now;
+  // A clock that returns something other than a time would leave the circuit open for good.
+  const now = (): number => {
+    const time = clock();
+    return Number.isFinite(time) ? time : Date.now();
+  };
+
+  let failures = 0;
+  /** When a trial may be made; `undefined` while the circuit is closed. */
+  let openUntil: number | undefined;
+  /** Until when the trial in flight is waited for; 0 when there is none. */
+  let trialUntil = 0;
+  /** Changes with every state change, so a call that settles late cannot speak for a new state. */
+  let epoch = 0;
+
+  const change = (state: CircuitState): void => {
+    epoch++;
+    quiet(() => onStateChange?.(state));
+  };
+  const open = (): void => {
+    openUntil = now() + resetAfter;
+    trialUntil = 0;
+    change('open');
+  };
+  const close = (): void => {
+    openUntil = undefined;
+    trialUntil = 0;
+    failures = 0;
+    change('closed');
+  };
+
+  return {
+    get state() {
+      if (openUntil === undefined) return 'closed';
+      return now() < openUntil ? 'open' : 'half-open';
+    },
+    async run(call) {
+      if (typeof call !== 'function') throw new TypeError('run() takes a function to call');
+      let trial = false;
+      if (openUntil !== undefined) {
+        const time = now();
+        const wait = Math.max(openUntil, trialUntil) - time;
+        if (wait > 0) throw new CircuitOpenError(wait);
+        trial = true;
+        trialUntil = time + resetAfter;
+        change('half-open');
+      }
+      const started = epoch;
+      try {
+        const value = await call();
+        if (started === epoch) {
+          if (trial) close();
+          else failures = 0;
+        }
+        return value;
+      } catch (error) {
+        if (started === epoch) {
+          const counts = !isFailure || quiet(() => isFailure(error)) !== false;
+          if (!counts) {
+            // The dependency answered, which is all a trial has to show.
+            if (trial) close();
+            else failures = 0;
+          } else if (trial || ++failures >= threshold) {
+            open();
+          }
+        }
+        throw error;
+      }
+    },
+  };
+}

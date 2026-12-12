@@ -30,6 +30,13 @@ export interface CachedOptions {
 /** When an entry stops being fresh, in Unix milliseconds. */
 const FRESH_UNTIL = 'x-edgetime-fresh-until';
 
+/**
+ * How long a stale entry counts as fresh again once a request has started to reload it, so the
+ * requests that arrive meanwhile serve it instead of each starting a load of their own. A reload
+ * that takes longer, or fails, is started again by the first request after that.
+ */
+const REFRESH_CLAIM_MS = 10_000;
+
 function cacheUrl(key: string): string {
   // The Cache API is keyed by URL. `.invalid` can never be a real origin.
   // In the query, not the path: a path of `.` or `..` would be normalised away.
@@ -86,19 +93,30 @@ export async function cached<T>(
         fallback = { value };
         if (options.waitUntil) {
           const target = url;
+          // The entry is written back marked fresh for a moment, which is what later requests
+          // see while this one reloads it. It still leaves the cache when it would have.
+          const now = Date.now();
+          const expires = freshUntil + stale * 1000;
+          const claimed =
+            expires - now >= 1000
+              ? put(
+                  cache,
+                  target,
+                  JSON.stringify(value),
+                  Math.min(now + REFRESH_CLAIM_MS, expires),
+                  Math.floor((expires - now) / 1000),
+                )
+              : Promise.resolve();
           // Loads and stores the next value, resolving to it as it will read back.
           const refresh = load().then(async (loaded) => {
             const entry = serialize(loaded);
             if (!entry) return loaded;
-            await put(cache, target, entry.text, options);
+            // In this order, so the mark can never replace the value that follows it.
+            await claimed;
+            await store(cache, target, entry.text, options);
             return entry.value;
           });
-          if (
-            handOff(
-              options.waitUntil,
-              refresh.catch(() => {}),
-            )
-          )
+          if (handOff(options.waitUntil, Promise.all([claimed, refresh.catch(() => {})])))
             return value;
           // The hand-off failed, so this request waits for the refresh it already started.
           try {
@@ -124,7 +142,7 @@ export async function cached<T>(
   if (url === undefined) return loaded;
   const entry = serialize(loaded);
   if (!entry) return loaded;
-  const write = put(cache, url, entry.text, options);
+  const write = store(cache, url, entry.text, options);
   if (!handOff(options.waitUntil, write)) await write;
   // A miss returns what the next hit will: the value as JSON carries it.
   return entry.value;
@@ -141,8 +159,8 @@ function serialize<T>(value: T | undefined): { text: string; value: T } | undefi
   }
 }
 
-/** Writes an entry, stamped with when it stops being fresh. Never rejects. */
-async function put(
+/** Writes a newly loaded entry, fresh for `ttl` and kept for the grace period after it. */
+function store(
   cache: ResponseCache,
   url: string,
   serialized: string,
@@ -150,14 +168,28 @@ async function put(
 ): Promise<void> {
   const ttl = Math.trunc(options.ttl);
   const stale = Math.trunc(options.staleWhileRevalidate ?? 0);
+  return put(cache, url, serialized, Date.now() + ttl * 1000, ttl + stale);
+}
+
+/**
+ * Writes an entry that is fresh until `freshUntil` (Unix milliseconds) and kept for `maxAge`
+ * seconds. Never rejects.
+ */
+async function put(
+  cache: ResponseCache,
+  url: string,
+  serialized: string,
+  freshUntil: number,
+  maxAge: number,
+): Promise<void> {
   try {
     await cache.put(
       url,
       new Response(serialized, {
         headers: {
           'content-type': 'application/json',
-          'cache-control': `max-age=${ttl + stale}`,
-          [FRESH_UNTIL]: String(Date.now() + ttl * 1000),
+          'cache-control': `max-age=${maxAge}`,
+          [FRESH_UNTIL]: String(freshUntil),
         },
       }),
     );

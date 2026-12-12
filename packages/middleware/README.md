@@ -36,10 +36,33 @@ Sets the `requestId` var and echoes it in a response header.
 | `trustInbound` | `false` | Reuse a well-formed ID sent by the caller. Turn on only behind a proxy you trust to set it. |
 | `generate` | `crypto.randomUUID()` | Produces a new ID. If it throws, or returns something a header cannot carry, a UUID is used. |
 
+## `traceContext({ trustInbound? })`
+
+Gives each request a place in a distributed trace ([W3C Trace Context](https://www.w3.org/TR/trace-context/))
+and exposes it as the `trace` var: `{ traceId, spanId, parentId, sampled, traceparent, tracestate }`.
+Send `traceparent` on the calls the request makes, and the services behind this one log the same
+trace ID:
+
+```ts
+router.use(traceContext({ trustInbound: true }));
+
+const trace = c.get('trace');
+await fetch(upstream, { headers: { traceparent: trace.traceparent } });
+```
+
+Every request gets a new `spanId`. By default it also starts a new trace. With `trustInbound`, a
+valid `traceparent` from the caller is continued instead: its trace ID and sampled flag are kept,
+its span becomes `parentId`, and its `tracestate` is passed on. Turn that on only behind a proxy
+or service you trust to set the header, since callers could otherwise choose the trace IDs in
+your logs. An invalid header starts a new trace. `parseTraceparent(header)` does the parsing on
+its own.
+
+This propagates and logs IDs; it does not record or export spans.
+
 ## `accessLog({ logger, fields? })`
 
-Writes one record per request with `method`, `path`, `status`, `durationMs` and `requestId`. The
-query string is left out. A 5xx is logged at `error` with the thrown error attached, a 4xx at
+Writes one record per request with `method`, `path`, `status`, `durationMs`, and `requestId` and
+`traceId` when `requestId()` and `traceContext()` ran before it. The query string is left out. A 5xx is logged at `error` with the thrown error attached, a 4xx at
 `warn`, and everything else at `info`. `fields(request)` adds members to each record. A logger or `fields` function that fails, or returns a promise that rejects, does not affect the response.
 
 ## `secureHeaders(overrides?)`
@@ -112,6 +135,19 @@ in one shared bucket would let one caller exhaust it for all the others. Use
 and returns `undefined` when it is absent or empty. Name only a header the platform overwrites on every
 request; one the client controls lets callers choose their own key.
 
+`addressKey(address, ipv6Bits?)` turns an address into the key to count it by. An IPv4 address is
+its own key. An IPv6 address is cut to its first 64 bits (or `ipv6Bits`), since one subscriber
+usually holds that whole range and could otherwise use a new address for every request. An
+IPv4-mapped IPv6 address counts as the IPv4 address it carries, and text that is not an address
+is returned unchanged.
+
+```ts
+key: (c) => {
+  const address = clientAddress(c.req, 'x-real-ip');
+  return address && addressKey(address);
+},
+```
+
 A limiter is anything with `limit({ key })` resolving to `{ success, remaining?, resetAt? }`,
 where `resetAt` is when the window ends in Unix milliseconds. When a refusal carries a `resetAt`
 within a year, `Retry-After` counts down to it instead of using `retryAfter`.
@@ -128,8 +164,9 @@ become an outage of the API. Either way, pass `onError` so the failure is logged
 silent.
 
 `withFallback(primary, fallback, { timeout?, onError? })` keeps a limit in place during an outage.
-It asks `primary` and, when that throws or takes longer than `timeout` (1000 ms by default), asks
-`fallback` instead. The fallback is usually a `memoryRateLimiter` with a similar limit, so each
+It asks `primary` and, when that throws or takes longer than `timeout` (500 ms by default), asks
+`fallback` instead. Keep that below the route's own `timeout`, which covers both limiters: at or
+above it, the route gives up before the fallback is asked. The fallback is usually a `memoryRateLimiter` with a similar limit, so each
 instance enforces a rough limit of its own until the shared limiter recovers. If both fail, the
 call fails and the route's `onLimiterError` decides.
 
@@ -158,3 +195,71 @@ for single-process servers and tests. It tracks at most `maxKeys` keys (10 000 b
 that, expired windows are dropped, and while every tracked window is still live, new keys share
 one overflow window with the same limit. No live count is ever reset, so a flood of distinct keys
 cannot clear another caller's limit; it can only crowd new callers into the overflow window. Keys longer than 256 characters are cut.
+
+## `idempotency(options)`
+
+Makes a request safe to send twice. The caller puts a key of its own choosing in the
+`Idempotency-Key` header. The first request with that key runs and its response is kept; a repeat
+gets that response again, marked `Idempotent-Replayed: true`, without the handler running.
+
+```ts
+import { idempotency } from '@edgetime/middleware';
+
+router.post(
+  '/orders',
+  idempotency<App>({
+    store: (c) => c.env.IDEMPOTENCY,
+    scope: (c) => c.get('auth').subject,
+  }),
+  createOrder,
+);
+```
+
+| Situation | Answer |
+| --- | --- |
+| First request with a key | The handler runs. A response below 500 is kept for `ttl`. |
+| Same key, same request, already answered | The kept response, with `Idempotent-Replayed: true`. |
+| Same key while the first is still running | `409` with `Retry-After: 1`. |
+| Same key, different method, path, query or body | `422`. |
+| The handler answered 5xx | Nothing is kept and the key is freed, so the caller can try again. |
+| No key | The request runs unprotected, or gets `400` with `required: true`. |
+| The response was larger than `maxResponseBytes` | It is sent as it is. A repeat gets `409` and does not run again. |
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `store` | required | Resolves the store for a request. `undefined` refuses the request with `503`. |
+| `scope` | required | Who the key belongs to, such as the authenticated subject. Keys are chosen by callers, so without a scope one caller could be handed another's response. `undefined` refuses the request with `503`. |
+| `header` | `idempotency-key` | The header that carries the key: 1 to 255 printable ASCII characters without spaces. |
+| `required` | `false` | Answer `400` when the header is missing. |
+| `methods` | `POST`, `PATCH` | The methods covered. |
+| `ttl` | `86400` | Seconds a finished request's response is kept. |
+| `lock` | `60` | Seconds an unfinished request holds its key. A request that dies without an answer frees the key after this long, so set it above the slowest handler. |
+| `maxRequestBytes` | 1 MiB | The largest request body read to tell requests apart; a larger one gets `413`. |
+| `maxResponseBytes` | 64 KiB | The largest response body kept for replay. |
+| `onError` | none | Told when a finished request could not be recorded or a key could not be freed. If it throws, the response is unaffected. |
+
+Everything that cannot be decided refuses the request rather than risk running it twice: a
+`store` or `scope` callback that throws, a store that fails, or a record the store returns in
+another shape all answer `503`. `Set-Cookie` is never kept, so credentials do not rest in the
+store, and a replayed response comes without it. Put the middleware after authentication, which
+`scope` usually reads from.
+
+A store is anything with these three methods:
+
+```ts
+interface IdempotencyStore {
+  // Records `record` unless the key is held. Resolves to undefined when it was recorded,
+  // and otherwise to the record already there.
+  begin(key: string, record: IdempotencyRecord, ttlSeconds: number): Promise<IdempotencyRecord | undefined>;
+  complete(key: string, record: IdempotencyRecord, ttlSeconds: number): Promise<void>;
+  release(key: string): Promise<void>;
+}
+```
+
+`begin` has to be atomic: of two requests that arrive together with one key, only one may be told
+the key was free. A store with a conditional write provides that; an eventually consistent
+key-value store does not. Keys are SHA-256 digests, so they are safe to use as names.
+
+`memoryIdempotencyStore({ maxKeys? })` keeps records in process memory, for single-process
+servers and tests. It holds at most `maxKeys` keys (10 000 by default) and fails `begin` for new
+keys past that, which refuses those requests with `503`.

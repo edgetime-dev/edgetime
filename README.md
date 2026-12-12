@@ -10,8 +10,8 @@ Workers, Node, Deno and Bun. Each package solves one problem and can be used wit
 | [`@edgetime/http`](packages/http) | Problem-details errors, size-limited body readers, cookies, conditional and range requests, schema validation | none |
 | [`@edgetime/log`](packages/log) | Structured JSON logger with child loggers and redaction | none |
 | [`@edgetime/config`](packages/config) | Strict boolean flags and required variables | none |
-| [`@edgetime/resilience`](packages/resilience) | Retry with backoff, bounded concurrency, fallback reads, replicated writes | none |
-| [`@edgetime/middleware`](packages/middleware) | Request ID, access log, CORS, security headers, cross-origin write protection, rate limiting | none |
+| [`@edgetime/resilience`](packages/resilience) | Retry with backoff, circuit breaker, bounded concurrency, fallback reads, replicated writes | none |
+| [`@edgetime/middleware`](packages/middleware) | Request ID, trace context, access log, CORS, security headers, cross-origin write protection, rate limiting, idempotency keys | none |
 | [`@edgetime/auth`](packages/auth) | Sealed tokens, bearer and OAuth resource-server helpers, scope checks | none |
 | `@edgetime/auth/jwt`, `@edgetime/auth/session` | JWT verification, encrypted cookie sessions | [jose](https://github.com/panva/jose) |
 | [`@edgetime/cloudflare`](packages/cloudflare) | Queue consumers, Cache API read-through, Turnstile verification | `@edgetime/resilience` |

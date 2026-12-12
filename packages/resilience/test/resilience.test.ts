@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { backoff, firstAvailable, mapLimit, retry, writeAll } from '../src/index.ts';
+import {
+  backoff,
+  CircuitOpenError,
+  circuitBreaker,
+  firstAvailable,
+  mapLimit,
+  retry,
+  writeAll,
+} from '../src/index.ts';
 
 test('backoff doubles from the base and stops at the cap', () => {
   assert.deepEqual(
@@ -183,4 +191,147 @@ test('failing reporters and invalid delays do not change the outcome', async () 
     sleep,
   });
   assert.ok(Number.isFinite(waits[3]) && (waits[3] ?? -1) >= 0);
+});
+
+test('a circuit opens after failures in a row, tries once, and closes on success', async () => {
+  let time = 0;
+  const states: string[] = [];
+  const breaker = circuitBreaker({
+    failures: 2,
+    resetAfter: 1000,
+    now: () => time,
+    onStateChange: (state) => {
+      states.push(state);
+      throw new Error('listener bug');
+    },
+  });
+  const fail = () => breaker.run(async () => Promise.reject(new Error('down')));
+  const ok = () => breaker.run(async () => 'ok');
+  let calls = 0;
+  const counted = () =>
+    breaker.run(async () => {
+      calls++;
+      return 'ok';
+    });
+
+  // A success between failures starts the count again.
+  await assert.rejects(fail(), /down/);
+  assert.equal(await ok(), 'ok');
+  await assert.rejects(fail(), /down/);
+  assert.equal(breaker.state, 'closed');
+  await assert.rejects(fail(), /down/);
+  assert.equal(breaker.state, 'open');
+
+  // Open: nothing is called, and the error says how long to wait.
+  time = 400;
+  await assert.rejects(
+    counted(),
+    (error) => error instanceof CircuitOpenError && error.retryAfter === 600,
+  );
+  assert.equal(calls, 0);
+
+  // One trial is let through; while it runs, the others are still refused.
+  time = 1000;
+  assert.equal(breaker.state, 'half-open');
+  let finish: ((value: string) => void) | undefined;
+  const trial = breaker.run(
+    () =>
+      new Promise<string>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  await assert.rejects(counted(), CircuitOpenError);
+  finish?.('recovered');
+  assert.equal(await trial, 'recovered');
+  assert.equal(breaker.state, 'closed');
+  assert.equal(await counted(), 'ok');
+
+  // A failed trial opens it again for the full time.
+  await assert.rejects(fail(), /down/);
+  await assert.rejects(fail(), /down/);
+  time = 2500;
+  await assert.rejects(fail(), /down/);
+  assert.equal(breaker.state, 'open');
+  await assert.rejects(
+    counted(),
+    (error) => error instanceof CircuitOpenError && error.retryAfter === 1000,
+  );
+  assert.deepEqual(states, ['open', 'half-open', 'closed', 'open', 'half-open', 'open']);
+});
+
+test('a circuit ignores failures that are answers, late results and a stuck trial', async () => {
+  let time = 0;
+  class NotFound extends Error {}
+  const breaker = circuitBreaker({
+    failures: 1,
+    resetAfter: 1000,
+    now: () => time,
+    isFailure: (error) => {
+      if (error instanceof RangeError) throw new Error('predicate bug');
+      return !(error instanceof NotFound);
+    },
+  });
+  await assert.rejects(
+    breaker.run(async () => Promise.reject(new NotFound())),
+    NotFound,
+  );
+  assert.equal(breaker.state, 'closed');
+  // A predicate that throws has not said "ignore it".
+  await assert.rejects(
+    breaker.run(async () => Promise.reject(new RangeError('x'))),
+    RangeError,
+  );
+  assert.equal(breaker.state, 'open');
+
+  // A trial that never settles is given up on, and the next call becomes the trial.
+  time = 1000;
+  const stuck = breaker.run(() => new Promise<string>(() => {}));
+  void stuck;
+  time = 1500;
+  await assert.rejects(
+    breaker.run(async () => 'x'),
+    CircuitOpenError,
+  );
+  time = 2000;
+  // A trial that fails with an answer shows the dependency is back.
+  await assert.rejects(
+    breaker.run(async () => Promise.reject(new NotFound())),
+    NotFound,
+  );
+  assert.equal(breaker.state, 'closed');
+
+  // A call that began before the circuit opened and settles afterwards changes nothing.
+  let settle: (() => void) | undefined;
+  const slow = breaker.run(
+    () =>
+      new Promise<string>((resolve) => {
+        settle = () => resolve('late');
+      }),
+  );
+  await assert.rejects(
+    breaker.run(async () => Promise.reject(new Error('down'))),
+    /down/,
+  );
+  assert.equal(breaker.state, 'open');
+  settle?.();
+  assert.equal(await slow, 'late');
+  assert.equal(breaker.state, 'open');
+
+  // A function that throws before returning a promise is a failure like any other.
+  const sync = circuitBreaker({ failures: 1 });
+  await assert.rejects(
+    sync.run(() => {
+      throw new Error('sync');
+    }),
+    /sync/,
+  );
+  assert.equal(sync.state, 'open');
+  await assert.rejects(sync.run(undefined as never), TypeError);
+
+  for (const bad of [0, 1.5, Number.NaN])
+    assert.throws(() => circuitBreaker({ failures: bad }), RangeError);
+  for (const bad of [0, -1, Number.NaN, 86_400_001])
+    assert.throws(() => circuitBreaker({ resetAfter: bad }), RangeError);
+  assert.throws(() => circuitBreaker({ isFailure: 'no' as never }), TypeError);
+  assert.equal(circuitBreaker({ now: () => Number.NaN }).state, 'closed');
 });

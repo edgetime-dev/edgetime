@@ -35,6 +35,13 @@ export interface LoggerOptions {
    * URL. Each is replaced with `[redacted]`. Defaults to `true`.
    */
   scrub?: boolean;
+  /**
+   * Further patterns for secrets inside string values and the message, such as the shape of an
+   * API key this service issues. Each match is replaced with `[redacted]`. At most 16, and they
+   * apply only while `scrub` is on. Write them so they cannot backtrack badly: they run on
+   * text a caller may have chosen, up to about 8 KiB of each string.
+   */
+  scrubPatterns?: readonly RegExp[];
   /** Where records go. Defaults to one JSON line on the matching `console` method. */
   sink?: (record: LogRecord) => void;
 }
@@ -71,6 +78,8 @@ interface Redaction {
   readonly contains: readonly string[];
   readonly exact: ReadonlySet<string>;
   readonly scrub: boolean;
+  /** The application's own patterns, each with the `g` flag. */
+  readonly patterns: readonly RegExp[];
   /** What each name seen so far was judged, bounded by {@link MAX_CACHED_NAMES}. */
   readonly names: Map<string, boolean>;
 }
@@ -80,9 +89,14 @@ interface Redaction {
  * user information, query and fragment of a URL. Each repeated part is a character class that
  * excludes whatever ends it, and a URL always matches once its scheme does, so matching stays
  * linear in the length of the text.
+ *
+ * A token is looked for once per run of token characters, from the first `eyJ` in the run that
+ * starts a word: a later one in the same run is followed by the same text, so it fails wherever
+ * the first did, and trying each would make a run of them quadratic. The lookahead finds that
+ * first `eyJ` and, being a lookahead, is never retried with another.
  */
 const SECRET_VALUE =
-  /\b(Bearer|Basic)(\s+)([A-Za-z0-9\-._~+/]+=*)|\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*){1,3}|(\bhttps?:\/\/)([^\s/?#@]*@)?([^\s?#]*)([?#]\S*)?/gi;
+  /\b(Bearer|Basic)(\s+)([A-Za-z0-9\-._~+/]+=*)|(?<![A-Za-z0-9_-])(?=([A-Za-z0-9_-]*?)\beyJ)\4eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*){1,3}|(\bhttps?:\/\/)([^\s/?#@]*@)?([^\s?#]*)([?#]\S*)?/gi;
 
 /** Words that follow `Bearer` or `Basic` in prose rather than as a credential. */
 function looksLikeCredential(text: string): boolean {
@@ -100,6 +114,7 @@ export function scrubSecrets(text: string): string {
       scheme?: string,
       space?: string,
       credential?: string,
+      before?: string,
       origin?: string,
       userinfo?: string,
       rest?: string,
@@ -108,7 +123,8 @@ export function scrubSecrets(text: string): string {
       if (scheme !== undefined) {
         return looksLikeCredential(credential!) ? `${scheme}${space}[redacted]` : match;
       }
-      if (origin === undefined) return '[redacted]';
+      // What came before the token in its run, such as the `id-` of `id-eyJ...`, is kept.
+      if (origin === undefined) return `${before ?? ''}[redacted]`;
       if (userinfo === undefined && query === undefined) return match;
       return `${origin}${userinfo === undefined ? '' : '[redacted]@'}${rest}${query === undefined ? '' : `${query[0]}[redacted]`}`;
     },
@@ -122,6 +138,12 @@ const MAX_DEPTH = 6;
 const MAX_ITEMS = 100;
 const MAX_VALUES = 2000;
 const MAX_STRING = 8192;
+/**
+ * How far past {@link MAX_STRING} the application's patterns look, so a secret that straddles
+ * the cut is still found whole before the rest is dropped.
+ */
+const PATTERN_SLACK = 256;
+const MAX_PATTERNS = 16;
 const MAX_KEYS = 200;
 /** Characters of content in one record, across all strings, names and other values. */
 const MAX_CHARS = 64_000;
@@ -146,14 +168,33 @@ const MAX_KEY = 256;
 const MAX_CACHED_NAMES = 1024;
 
 function isSensitive(name: string, redact: Redaction): boolean {
-  const known = redact.names.get(name);
+  // A name longer than any real field name is judged by its start and not remembered: a name
+  // can be data, and remembering it would hold on to all of it.
+  const long = name.length > MAX_KEY;
+  const known = long ? undefined : redact.names.get(name);
   if (known !== undefined) return known;
-  const normalized = normalizeName(name);
+  const normalized = normalizeName(long ? name.slice(0, MAX_KEY) : name);
   const sensitive =
     redact.exact.has(normalized) || redact.contains.some((word) => normalized.includes(word));
+  if (long) return sensitive;
   if (redact.names.size >= MAX_CACHED_NAMES) redact.names.clear();
   redact.names.set(name, sensitive);
   return sensitive;
+}
+
+/** Scrubs a string value or a message with the built-in rules and the application's patterns. */
+function scrubbed(text: string, redact: Redaction): string {
+  if (!redact.scrub) return text;
+  let out = text;
+  if (redact.patterns.length > 0) {
+    // Only what can survive clipping is searched, which bounds what a slow pattern can cost.
+    const reach = MAX_STRING + PATTERN_SLACK;
+    let head = out.length > reach ? out.slice(0, reach) : out;
+    const tail = out.length > reach ? out.slice(reach) : '';
+    for (const pattern of redact.patterns) head = head.replace(pattern, '[redacted]');
+    out = head + tail;
+  }
+  return scrubSecrets(out);
 }
 
 /** A URL without the parts that carry credentials: user, password, query and fragment. */
@@ -188,8 +229,7 @@ class Sanitizer {
   }
 
   visit(value: unknown): unknown {
-    if (typeof value === 'string')
-      return this.#clip(this.#redact.scrub ? scrubSecrets(value) : value);
+    if (typeof value === 'string') return this.#clip(scrubbed(value, this.#redact));
     if (typeof value === 'function' || typeof value === 'symbol') return undefined;
     if (typeof value === 'bigint') return this.#clip(value.toString());
     if (value === null || typeof value !== 'object') {
@@ -344,8 +384,23 @@ export function createLogger(options: LoggerOptions = {}): Logger {
   const words = options.redact ?? DEFAULT_REDACT;
   const scrub = options.scrub ?? true;
   if (typeof scrub !== 'boolean') throw new TypeError('Log scrub must be a boolean');
+  const patterns = options.scrubPatterns ?? [];
+  if (!Array.isArray(patterns) || patterns.length > MAX_PATTERNS) {
+    throw new TypeError(`Log scrubPatterns must be a list of at most ${MAX_PATTERNS} patterns`);
+  }
   const redact: Redaction = {
     scrub,
+    // Copied with the `g` flag: every match is replaced, and the caller's pattern, which may
+    // be in use elsewhere, keeps its own state.
+    patterns: patterns.map((pattern) => {
+      if (!(pattern instanceof RegExp)) {
+        throw new TypeError('Log scrubPatterns must be regular expressions');
+      }
+      return new RegExp(
+        pattern.source,
+        pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`,
+      );
+    }),
     names: new Map(),
     contains: words
       .filter((word) => !word.startsWith('='))
@@ -372,7 +427,7 @@ export function createLogger(options: LoggerOptions = {}): Logger {
       const time = new Date().toISOString();
       let message: string;
       try {
-        const raw = scrub ? scrubSecrets(String(text)) : String(text);
+        const raw = scrubbed(String(text), redact);
         message = raw.length > MAX_STRING ? `${raw.slice(0, MAX_STRING)}[truncated]` : raw;
       } catch {
         message = '[unreadable]';

@@ -4,6 +4,7 @@ import { errorHandler } from '@edgetime/http';
 import { Router } from '@edgetime/router';
 import {
   accessLog,
+  addressKey,
   cors,
   enforceRateLimit,
   memoryRateLimiter,
@@ -213,4 +214,64 @@ test('at capacity the limiter reclaims expired keys between periodic sweeps', as
   assert.equal((await limit({ key: 'fourth' })).success, true);
   assert.equal((await limit({ key: 'third' })).success, false);
   assert.equal((await limit({ key: 'another' })).success, false);
+});
+
+test('with default timeouts a hung primary still leaves time for the fallback', async () => {
+  const limiter = withFallback(hanging, memoryRateLimiter({ limit: 1, period: 60 }));
+  // The route's own timeout covers the primary and the fallback together.
+  assert.equal((await enforceRateLimit(limiter, 'a'))?.success, true);
+  await assert.rejects(enforceRateLimit(limiter, 'a'), { status: 429 });
+});
+
+test('a full memory limiter drops expired windows and keeps live ones', async () => {
+  let time = 0;
+  const limiter = memoryRateLimiter({ limit: 1, period: 10, maxKeys: 3, now: () => time });
+  for (const key of ['a', 'b']) assert.equal((await limiter.limit({ key })).success, true);
+  time = 6000;
+  assert.equal((await limiter.limit({ key: 'c' })).success, true);
+  // Full, and nothing has expired: new keys share the overflow window.
+  assert.equal((await limiter.limit({ key: 'd' })).success, true);
+  assert.equal((await limiter.limit({ key: 'e' })).success, false);
+  // "a" and "b" have expired and make room; "c" is live and keeps its count.
+  time = 11_000;
+  assert.equal((await limiter.limit({ key: 'f' })).success, true);
+  assert.equal((await limiter.limit({ key: 'g' })).success, true);
+  assert.equal((await limiter.limit({ key: 'c' })).success, false);
+  assert.equal((await limiter.limit({ key: 'f' })).success, false);
+});
+
+test('addressKey counts an IPv6 address by its prefix and an IPv4 address whole', () => {
+  assert.equal(addressKey('192.0.2.7'), '192.0.2.7');
+  assert.equal(addressKey('2001:db8:1:2:3:4:5:6'), '2001:db8:1:2::/64');
+  assert.equal(addressKey('2001:DB8:1:2::ffff'), '2001:db8:1:2::/64');
+  assert.equal(addressKey('2001:db8:1:2:aaaa::'), addressKey('2001:0db8:0001:0002::1'));
+  assert.notEqual(addressKey('2001:db8:1:2::1'), addressKey('2001:db8:1:3::1'));
+  assert.equal(addressKey('::1'), '0:0:0:0::/64');
+  assert.equal(addressKey('2001:db8:1:2:3:4:5:6', 48), '2001:db8:1::/48');
+  assert.equal(addressKey('2001:db8:1:2ff:3:4:5:6', 56), '2001:db8:1:200::/56');
+  assert.equal(addressKey('2001:db8:1:2:3:4:5:6', 128), '2001:db8:1:2:3:4:5:6/128');
+  assert.equal(addressKey('2001:db8::192.0.2.7', 128), '2001:db8:0:0:0:0:c000:207/128');
+  // An IPv4 address in IPv6 clothing is the same client as the IPv4 address.
+  assert.equal(addressKey('::ffff:192.0.2.7'), '192.0.2.7');
+  assert.equal(addressKey('::FFFF:c000:207'), '192.0.2.7');
+  // Anything that is not an address is still a key, unchanged.
+  for (const text of [
+    '',
+    'unknown',
+    '1:2:3',
+    '1::2::3',
+    '1:2:3:4:5:6:7:8:9',
+    '::g',
+    'fe80::1%eth0',
+    '1:2:3:4:5:6:7::8',
+    '::1.2.3',
+    '::256.1.1.1',
+    `${'1:'.repeat(40)}1`,
+  ]) {
+    assert.equal(addressKey(text), text, text);
+  }
+  for (const bits of [0, 129, 1.5, Number.NaN]) {
+    assert.throws(() => addressKey('::1', bits), RangeError);
+  }
+  assert.throws(() => addressKey(undefined as never), TypeError);
 });

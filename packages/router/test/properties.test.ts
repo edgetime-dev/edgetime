@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hostOf, normalizePath, pathOf } from '../src/index.ts';
+import { hostOf, normalizePath, pathOf, Router } from '../src/index.ts';
 
 /** A small seeded generator, so a failing case can be reproduced from the seed in the message. */
 function random(seed: number): () => number {
@@ -91,5 +91,22 @@ test('pathOf and hostOf agree with the URL parser on runtime-normalised URLs', (
     }
     assert.equal(pathOf(url.href), url.pathname, url.href);
     assert.equal(hostOf(url.href), url.hostname, url.href);
+  }
+});
+
+test('a path is refused exactly when it has a dot segment once normalised', async () => {
+  const next = random(3);
+  const app = new Router({ strictParams: false }).all('/*', (c) => c.text('ok'));
+  for (let run = 0; run < RUNS; run++) {
+    const path = `/${text(next, 10)}`.replace(/[?#]/g, '');
+    const response = await app.fetch({
+      url: `http://x${path}`,
+      method: 'GET',
+      headers: new Headers(),
+    } as Request);
+    const dotted = normalizePath(path)
+      .split('/')
+      .some((segment) => segment === '.' || segment === '..');
+    assert.equal(response.status, dotted ? 404 : 200, JSON.stringify(path));
   }
 });

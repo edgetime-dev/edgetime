@@ -30,6 +30,9 @@ The handler receives `(request, env, ctx)`. `env` is the value you pass in the o
 | `headersTimeout` | Node's 60 000 | Milliseconds to receive the request headers. |
 | `keepAliveTimeout` | Node's 5 000 | Milliseconds an idle keep-alive connection stays open. |
 | `maxHeaderSize` | Node's 16 KiB | Largest request header block, from 1 KiB to 1 MiB. |
+| `socketTimeout` | `0`, no limit | Milliseconds a connection may go without sending or receiving anything before it is closed. It frees a connection held by a client that stopped reading, and also ends a request whose handler is silent that long, so set it above the slowest one. |
+| `maxConnections` | no limit | The most connections open at once; further ones are refused. |
+| `backgroundTimeout` | no limit | Milliseconds `waitUntil` work may take. Work still running then is reported to `onError` and no longer waited for by a shutdown; it is not stopped. |
 
 The timeouts are whole milliseconds up to a day; any other value throws at start-up.
 
@@ -83,7 +86,7 @@ process.once('SIGTERM', async () => {
 
 ## Other servers
 
-`createListener(handler, { env, origin?, onError? })` returns a `(request, response)` listener for
+`createListener(handler, { env, origin?, onError?, backgroundTimeout? })` returns a `(request, response)` listener for
 `node:https` or the HTTP/2 compatibility API. Its `drain(timeout?)` method does the waiting part
 of a shutdown for a server you manage: call it after `server.close()`, and it resolves to `true`
 once no request or `waitUntil` work is left, or `false` after `timeout` milliseconds. `toRequest(incoming, origin?)` and
