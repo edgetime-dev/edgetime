@@ -5,6 +5,7 @@ import { build } from 'esbuild';
 
 const entries = [
   ['@edgetime/router', 'packages/router/src/index.ts'],
+  ['@edgetime/openapi', 'packages/openapi/src/index.ts'],
   ['@edgetime/http', 'packages/http/src/index.ts'],
   ['@edgetime/log', 'packages/log/src/index.ts'],
   ['@edgetime/config', 'packages/config/src/index.ts'],

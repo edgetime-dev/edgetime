@@ -148,6 +148,10 @@ const app = new Router<App>().extend(health());
   nothing it does after an `await` is added.
 - Use `mount()` instead when the feature is a router of its own under a prefix.
 
+`router.routes()` iterates over fresh `{ method, path }` records in registration order. Paths are
+normalized and include mount prefixes. Only explicitly registered routes appear. `all()` uses
+the method `*`.
+
 ## Other exports
 
 | Export | Purpose |
