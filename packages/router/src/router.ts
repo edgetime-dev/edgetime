@@ -342,6 +342,11 @@ export class Router<T extends AppTypes = AppTypes> {
     return new Response(null, response);
   };
 
+  /** Lists registered routes in order, including routes copied by mount(). */
+  *routes(): IterableIterator<{ method: string; path: string }> {
+    for (const { method, path } of this.#routes) yield { method, path };
+  }
+
   get<P extends string>(path: P, ...handlers: Middleware<T, PathParams<P>>[]): this {
     return this.on('GET', path, ...handlers);
   }

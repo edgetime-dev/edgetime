@@ -5,6 +5,9 @@
       "path": "packages/router"
     },
     {
+      "path": "packages/openapi"
+    },
+    {
       "path": "packages/http"
     },
     {

@@ -195,6 +195,12 @@ importers:
         specifier: 'catalog:'
         version: 24.19.4
 
+  packages/openapi:
+    devDependencies:
+      '@edgetime/router':
+        specifier: workspace:*
+        version: link:../router
+
   packages/resilience: {}
 
   packages/router: {}

@@ -6,6 +6,7 @@ Workers, Node, Deno and Bun. Each package solves one problem and can be used wit
 | Package | What it gives you | Runtime dependencies |
 | --- | --- | --- |
 | [`@edgetime/router`](packages/router) | Request router, middleware pipeline, typed per-request context, host dispatch | none |
+| [`@edgetime/openapi`](packages/openapi) | OpenAPI documents from registered routes | none |
 | [`@edgetime/http`](packages/http) | Problem-details errors, size-limited body readers, cookies, conditional and range requests, schema validation | none |
 | [`@edgetime/log`](packages/log) | Structured JSON logger with child loggers and redaction | none |
 | [`@edgetime/config`](packages/config) | Strict boolean flags and required variables | none |
@@ -118,7 +119,7 @@ choice would not suit every service:
 - A server-side session store. `createSessionCodec()` seals the cookie; pair it with your own
   store where sessions must be revocable.
 - Metrics and tracing exporters. Write a middleware or a log sink for the system you use.
-- API description generation, templating and static file serving.
+- Templating and static file serving.
 
 ### Writing an extension
 
