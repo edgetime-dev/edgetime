@@ -5,7 +5,7 @@ catalogMode: strict
 catalog:
   jose: 6.3.1
   typescript: 7.0.2
-  "@types/node": 24.19.4
+  "@types/node": 24.19.5
   "@biomejs/biome": 2.6.11
   esbuild: 0.28.2
   cf: 1.1.0
