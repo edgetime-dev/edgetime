@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { createListener, serve } from '../src/index.ts';
@@ -103,4 +103,32 @@ test('server limits and drain timeouts are checked when they are set', async () 
   assert.equal(server.keepAliveTimeout, 250);
   assert.equal((server as unknown as { maxHeaderSize: number }).maxHeaderSize, 8192);
   assert.equal(await server.shutdown(), true);
+});
+
+test('detached drain calls wait independently for background work', async () => {
+  let finish!: () => void;
+  const work = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const listener = createListener(
+    (_request, _env, { waitUntil }) => {
+      waitUntil(work);
+      return new Response('ok');
+    },
+    { env: {} },
+  );
+  const server = createServer(listener);
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    await get((server.address() as AddressInfo).port, '/');
+    const { drain } = listener;
+    const waiting = drain(5000);
+    assert.equal(await drain(1), false);
+    finish();
+    assert.equal(await waiting, true);
+    assert.equal(await drain(), true);
+  } finally {
+    finish();
+    server.close();
+  }
 });

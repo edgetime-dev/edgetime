@@ -366,6 +366,66 @@ function assertWait(name: string, value: unknown, allowZero: boolean): void {
   }
 }
 
+/** A listener drains once both requests and their background work have finished. */
+class DrainTracker {
+  #active = 0;
+  #pending = new Set<Promise<unknown>>();
+  #waiters = new Set<() => void>();
+  #draining = false;
+  #report: (error: unknown) => void;
+
+  constructor(report: (error: unknown) => void) {
+    this.#report = report;
+  }
+
+  get draining(): boolean {
+    return this.#draining;
+  }
+
+  get #idle(): boolean {
+    return this.#active === 0 && this.#pending.size === 0;
+  }
+
+  begin(): void {
+    this.#active++;
+  }
+
+  finish(): void {
+    this.#active--;
+    this.#settle();
+  }
+
+  waitUntil(promise: Promise<unknown>): void {
+    const tracked = Promise.resolve(promise)
+      .catch(this.#report)
+      .finally(() => {
+        this.#pending.delete(tracked);
+        this.#settle();
+      });
+    this.#pending.add(tracked);
+  }
+
+  #settle(): void {
+    if (this.#idle) for (const wake of this.#waiters) wake();
+  }
+
+  drain(timeout = 10_000): Promise<boolean> {
+    assertWait('Drain timeout', timeout, false);
+    this.#draining = true;
+    if (this.#idle) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      const done = (drained: boolean): void => {
+        clearTimeout(timer);
+        this.#waiters.delete(wake);
+        resolve(drained);
+      };
+      const wake = (): void => done(true);
+      const timer = setTimeout(() => done(false), timeout);
+      this.#waiters.add(wake);
+    });
+  }
+}
+
 /**
  * Adapts a fetch handler, such as `router.fetch`, to Node's `(request, response)` listener, for
  * `node:http`, `node:https` and the HTTP/2 compatibility API. A handler that throws is answered
@@ -388,30 +448,13 @@ export function createListener<E>(handler: FetchHandler<E>, options: ListenerOpt
       // Nothing more useful can be done with it.
     }
   };
-  // In-flight requests and background work, so a shutdown can wait for both.
-  let active = 0;
-  const pending = new Set<Promise<unknown>>();
-  let draining = false;
-  const waiters = new Set<() => void>();
-  const settle = (): void => {
-    if (active === 0 && pending.size === 0) for (const wake of waiters) wake();
-  };
-  const ctx: NodeContext = {
-    waitUntil(promise) {
-      const tracked = Promise.resolve(promise)
-        .catch(report)
-        .finally(() => {
-          pending.delete(tracked);
-          settle();
-        });
-      pending.add(tracked);
-    },
-  };
+  const tracker = new DrainTracker(report);
+  const ctx: NodeContext = { waitUntil: (promise) => tracker.waitUntil(promise) };
 
   const origin = options.origin === undefined ? undefined : publicOrigin(options.origin);
 
   const listener = (incoming: IncomingMessage, outgoing: ServerResponse): void => {
-    active++;
+    tracker.begin();
     void (async () => {
       let request: Request;
       try {
@@ -431,7 +474,8 @@ export function createListener<E>(handler: FetchHandler<E>, options: ListenerOpt
       try {
         const response = await handler(request, options.env, ctx);
         // While draining, every HTTP/1 response closes its connection, so no request follows.
-        if (draining && incoming.httpVersionMajor < 2) outgoing.setHeader('connection', 'close');
+        if (tracker.draining && incoming.httpVersionMajor < 2)
+          outgoing.setHeader('connection', 'close');
         await sendResponse(response, outgoing);
         await discardBody(request, incoming);
       } catch (error) {
@@ -453,25 +497,10 @@ export function createListener<E>(handler: FetchHandler<E>, options: ListenerOpt
         }
       }
     })().finally(() => {
-      active--;
-      settle();
+      tracker.finish();
     });
   };
-  listener.drain = (timeout = 10_000): Promise<boolean> => {
-    assertWait('Drain timeout', timeout, false);
-    draining = true;
-    if (active === 0 && pending.size === 0) return Promise.resolve(true);
-    return new Promise<boolean>((resolve) => {
-      const done = (drained: boolean): void => {
-        clearTimeout(timer);
-        waiters.delete(wake);
-        resolve(drained);
-      };
-      const wake = (): void => done(true);
-      const timer = setTimeout(() => done(false), timeout);
-      waiters.add(wake);
-    });
-  };
+  listener.drain = (timeout?: number) => tracker.drain(timeout);
   return listener;
 }
 
