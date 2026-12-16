@@ -360,6 +360,11 @@ export function memoryRateLimiter(options: MemoryRateLimiterOptions): RateLimite
   };
   const windowMs = options.period * 1000;
   const windows = new Map<string, { start: number; count: number }>();
+  const sweep = (time: number): void => {
+    for (const [key, window] of windows) {
+      if (time - window.start >= windowMs) windows.delete(key);
+    }
+  };
   let lastSweep = now();
   let overflow: { start: number; count: number } | undefined;
   return {
@@ -368,13 +373,13 @@ export function memoryRateLimiter(options: MemoryRateLimiterOptions): RateLimite
       const key = name.length > 256 ? name.slice(0, 256) : name;
       const time = now();
       if (time - lastSweep >= windowMs) {
-        for (const [k, w] of windows) if (time - w.start >= windowMs) windows.delete(k);
+        sweep(time);
         lastSweep = time;
       }
       let window = windows.get(key);
       if (!window || time - window.start >= windowMs) {
         if (!window && windows.size >= maxKeys) {
-          for (const [k, w] of windows) if (time - w.start >= windowMs) windows.delete(k);
+          sweep(time);
         }
         if (!window && windows.size >= maxKeys) {
           // Evicting a live window would reset its count, so a caller cycling through keys could

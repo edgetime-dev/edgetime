@@ -75,3 +75,26 @@ test('the level is case-insensitive and an unknown one is refused', () => {
   assert.equal(records.length, 1);
   assert.throws(() => createLogger({ level: 'verbose' as never }), TypeError);
 });
+
+test('bound fields, nested log calls and later records have independent budgets', () => {
+  const large = Array.from({ length: 10 }, () => 'x'.repeat(8192));
+  const { records, log } = capture({ base: { large } });
+  const { info } = log;
+  const shared = { value: 42 };
+  info('outer', {
+    get nested() {
+      info('inner', { large });
+      return shared;
+    },
+    again: shared,
+    large,
+  });
+  info('later', { shared });
+  assert.deepEqual(
+    records.map((record) => record.message),
+    ['inner', 'outer', 'later'],
+  );
+  assert.deepEqual(records[1]!.nested, shared);
+  assert.deepEqual(records[1]!.again, shared);
+  assert.deepEqual(records[2]!.shared, shared);
+});

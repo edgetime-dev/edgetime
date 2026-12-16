@@ -199,3 +199,18 @@ test('withFallback counts against the fallback while the primary fails', async (
   assert.throws(() => withFallback(down, undefined as never), TypeError);
   assert.throws(() => withFallback(down, down, { timeout: 0 }), RangeError);
 });
+
+test('at capacity the limiter reclaims expired keys between periodic sweeps', async () => {
+  let time = 0;
+  const { limit } = memoryRateLimiter({ limit: 1, period: 1, maxKeys: 2, now: () => time });
+  await limit({ key: 'first' });
+  time = 500;
+  await limit({ key: 'second' });
+  time = 1000;
+  await limit({ key: 'third' });
+  await limit({ key: 'overflow' });
+  time = 1500;
+  assert.equal((await limit({ key: 'fourth' })).success, true);
+  assert.equal((await limit({ key: 'third' })).success, false);
+  assert.equal((await limit({ key: 'another' })).success, false);
+});

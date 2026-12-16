@@ -140,15 +140,6 @@ export function serializeError(error: unknown, depth = 0): unknown {
   return out;
 }
 
-interface Budget {
-  /** Values still allowed in this record. */
-  left: number;
-  /** Characters still allowed in this record. */
-  chars: number;
-  /** Objects on the path from the root to the value being visited. */
-  readonly path: object[];
-}
-
 const MAX_KEY = 256;
 
 /** Names remembered per logger. Field names repeat from record to record, so few are needed. */
@@ -165,12 +156,6 @@ function isSensitive(name: string, redact: Redaction): boolean {
   return sensitive;
 }
 
-function clip(value: string, budget: Budget): string {
-  const max = Math.min(MAX_STRING, Math.max(budget.chars, 0));
-  budget.chars -= Math.min(value.length, max);
-  return value.length > max ? `${value.slice(0, max)}[truncated]` : value;
-}
-
 /** A URL without the parts that carry credentials: user, password, query and fragment. */
 function safeUrl(url: URL): string {
   const copy = new URL(url.href);
@@ -185,59 +170,89 @@ function safeUrl(url: URL): string {
  * Copies a value into plain JSON data. It is bounded in depth, in total size and against cycles,
  * and a value that cannot be read costs only itself, never the record.
  */
-function sanitize(value: unknown, redact: Redaction, depth: number, budget: Budget): unknown {
-  if (typeof value === 'string') return clip(redact.scrub ? scrubSecrets(value) : value, budget);
-  if (typeof value === 'function' || typeof value === 'symbol') return undefined;
-  if (typeof value === 'bigint') return clip(value.toString(), budget);
-  if (value === null || typeof value !== 'object') {
-    budget.chars -= 8;
-    return value;
-  }
-  if (--budget.left < 0) return '[truncated]';
-  if (budget.path.includes(value)) return '[circular]';
-  // Entries of a Map or Set beyond what a record keeps; they are counted, not copied.
-  let extra = 0;
-  try {
-    if (value instanceof Error) value = serializeError(value);
-    else if (value instanceof Date) {
-      return Number.isNaN(value.getTime()) ? '[invalid date]' : value.toISOString();
-    } else if (value instanceof URL) return clip(safeUrl(value), budget);
-    else if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
-      return `[${value.byteLength} bytes]`;
-    } else if (value instanceof Set) {
-      extra = Math.max(value.size - MAX_ITEMS, 0);
-      value = take(value, MAX_ITEMS);
-    } else if (value instanceof Map) {
-      extra = Math.max(value.size - MAX_KEYS, 0);
-      value = Object.fromEntries(take(value, MAX_KEYS) as [unknown, unknown][]);
-    } else if (typeof Headers === 'function' && value instanceof Headers) {
-      value = Object.fromEntries(value);
-    }
-  } catch {
-    return '[unreadable]';
-  }
-  if (depth >= MAX_DEPTH) return '[truncated]';
+class Sanitizer {
+  #redact: Redaction;
+  #left = MAX_VALUES;
+  #chars = MAX_CHARS;
+  // The current ancestors give both the depth and the objects to check for cycles.
+  #path: object[] = [];
 
-  const source = value as object;
-  budget.path.push(source);
-  try {
-    if (Array.isArray(source)) {
-      // A `[name, value]` pair, the shape of a header list entry, is redacted like a field.
-      if (source.length === 2 && typeof source[0] === 'string' && isSensitive(source[0], redact)) {
-        return [clip(source[0], budget), '[redacted]'];
-      }
-      const items: unknown[] = [];
-      let left = extra;
-      for (let i = 0; i < source.length; i++) {
-        if (i >= MAX_ITEMS || budget.chars <= 0 || budget.left <= 0) {
-          left += source.length - i;
-          break;
-        }
-        items.push(sanitize(source[i], redact, depth + 1, budget));
-      }
-      if (left > 0) items.push(`[${left} more]`);
-      return items;
+  constructor(redact: Redaction) {
+    this.#redact = redact;
+  }
+
+  #clip(value: string): string {
+    const max = Math.min(MAX_STRING, Math.max(this.#chars, 0));
+    this.#chars -= Math.min(value.length, max);
+    return value.length > max ? `${value.slice(0, max)}[truncated]` : value;
+  }
+
+  visit(value: unknown): unknown {
+    if (typeof value === 'string')
+      return this.#clip(this.#redact.scrub ? scrubSecrets(value) : value);
+    if (typeof value === 'function' || typeof value === 'symbol') return undefined;
+    if (typeof value === 'bigint') return this.#clip(value.toString());
+    if (value === null || typeof value !== 'object') {
+      this.#chars -= 8;
+      return value;
     }
+    if (--this.#left < 0) return '[truncated]';
+    if (this.#path.includes(value)) return '[circular]';
+    // Entries of a Map or Set beyond what a record keeps; they are counted, not copied.
+    let extra = 0;
+    try {
+      if (value instanceof Error) value = serializeError(value);
+      else if (value instanceof Date) {
+        return Number.isNaN(value.getTime()) ? '[invalid date]' : value.toISOString();
+      } else if (value instanceof URL) return this.#clip(safeUrl(value));
+      else if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+        return `[${value.byteLength} bytes]`;
+      } else if (value instanceof Set) {
+        extra = Math.max(value.size - MAX_ITEMS, 0);
+        value = take(value, MAX_ITEMS);
+      } else if (value instanceof Map) {
+        extra = Math.max(value.size - MAX_KEYS, 0);
+        value = Object.fromEntries(take(value, MAX_KEYS) as [unknown, unknown][]);
+      } else if (typeof Headers === 'function' && value instanceof Headers) {
+        value = Object.fromEntries(value);
+      }
+    } catch {
+      return '[unreadable]';
+    }
+    if (this.#path.length >= MAX_DEPTH) return '[truncated]';
+
+    const source = value as object;
+    this.#path.push(source);
+    try {
+      return Array.isArray(source) ? this.#array(source, extra) : this.#record(source, extra);
+    } finally {
+      this.#path.pop();
+    }
+  }
+
+  #array(source: unknown[], extra: number): unknown[] {
+    // A `[name, value]` pair, the shape of a header list entry, is redacted like a field.
+    if (
+      source.length === 2 &&
+      typeof source[0] === 'string' &&
+      isSensitive(source[0], this.#redact)
+    ) {
+      return [this.#clip(source[0]), '[redacted]'];
+    }
+    const items: unknown[] = [];
+    let left = extra;
+    for (let i = 0; i < source.length; i++) {
+      if (i >= MAX_ITEMS || this.#chars <= 0 || this.#left <= 0) {
+        left += source.length - i;
+        break;
+      }
+      items.push(this.visit(source[i]));
+    }
+    if (left > 0) items.push(`[${left} more]`);
+    return items;
+  }
+
+  #record(source: object, extra: number): LogFields | '[unreadable]' {
     const out: LogFields = {};
     let keys: string[];
     try {
@@ -249,21 +264,21 @@ function sanitize(value: unknown, redact: Redaction, depth: number, budget: Budg
     let named = false;
     try {
       const { name } = source as { name?: unknown };
-      named = typeof name === 'string' && isSensitive(name, redact);
+      named = typeof name === 'string' && isSensitive(name, this.#redact);
     } catch {
       // An unreadable `name` is reported with the other fields below.
     }
     let left = extra;
     for (let i = 0; i < keys.length; i++) {
       const full = keys[i]!;
-      if (i >= MAX_KEYS || budget.chars <= 0 || budget.left <= 0) {
+      if (i >= MAX_KEYS || this.#chars <= 0 || this.#left <= 0) {
         left += keys.length - i;
         break;
       }
       // A name is data too when the object came from parsed input.
       const key = full.length > MAX_KEY ? `${full.slice(0, MAX_KEY)}[truncated]` : full;
-      budget.chars -= key.length;
-      if (isSensitive(key, redact) || (named && key === 'value')) {
+      this.#chars -= key.length;
+      if (isSensitive(key, this.#redact) || (named && key === 'value')) {
         out[key] = '[redacted]';
         continue;
       }
@@ -274,12 +289,10 @@ function sanitize(value: unknown, redact: Redaction, depth: number, budget: Budg
         out[key] = '[unreadable]';
         continue;
       }
-      out[key] = sanitize(item, redact, depth + 1, budget);
+      out[key] = this.visit(item);
     }
     if (left > 0) out['[truncated]'] = `${left} more`;
     return out;
-  } finally {
-    budget.path.pop();
   }
 }
 
@@ -350,11 +363,7 @@ export function createLogger(options: LoggerOptions = {}): Logger {
     // Bound fields are copied once, when the logger is made, and not again for every record.
     let fixed: LogFields;
     try {
-      fixed = sanitize(bound, redact, 0, {
-        left: MAX_VALUES,
-        chars: MAX_CHARS,
-        path: [],
-      }) as LogFields;
+      fixed = new Sanitizer(redact).visit(bound) as LogFields;
     } catch {
       fixed = { logError: 'bound fields could not be read' };
     }
@@ -370,8 +379,7 @@ export function createLogger(options: LoggerOptions = {}): Logger {
       }
       // Logging must never be the reason a request fails.
       try {
-        const budget: Budget = { left: MAX_VALUES, chars: MAX_CHARS, path: [] };
-        const safe = fields ? (sanitize(fields, redact, 0, budget) as LogFields) : undefined;
+        const safe = fields ? (new Sanitizer(redact).visit(fields) as LogFields) : undefined;
         emit({ ...fixed, ...safe, level, message, time });
       } catch {
         try {
