@@ -161,3 +161,20 @@ test('a secret read through get() is reused for a minute, then read again', asyn
   await assert.rejects(seal(failing, 'aud', 1, Math.floor(now / 1000) + 60), /at least 32/);
   assert.equal(reads, 4);
 });
+
+test('a secret store that does not answer fails the call instead of hanging it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stuck = { get: () => new Promise<string>(() => {}) };
+  const sealing = seal(stuck, 'aud', { id: 1 }, Math.floor(Date.now() / 1000) + 60);
+  const outcome = assert.rejects(sealing, /not read within 5000 ms/);
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(5000);
+  await outcome;
+  // One that throws outright is a rejection too, not an exception out of the call.
+  const broken = {
+    get: (): Promise<string> => {
+      throw new Error('store down');
+    },
+  };
+  await assert.rejects(seal(broken, 'aud', 1, Math.floor(Date.now() / 1000) + 60), /store down/);
+});

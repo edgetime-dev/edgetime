@@ -41,7 +41,11 @@ export interface JwtVerifierOptions {
    * `RS256`, `ES256` and `EdDSA` otherwise.
    */
   algorithms?: string[];
-  /** Expected `typ` header, such as `at+jwt`. */
+  /**
+   * Expected `typ` header, such as `at+jwt`. Not checked unless set. Set it when the issuer also
+   * signs other kinds of token for the same audience, such as ID tokens, so one of those cannot
+   * be presented as an access token.
+   */
   typ?: string;
   /** Claims that must be present. `exp` and `sub` always are. */
   requiredClaims?: string[];
@@ -241,6 +245,12 @@ export interface JwtAuthOptions<T extends AppTypes> {
    * that identify some callers by another claim. A missing or empty result is answered with 401.
    */
   subject?: (claims: JWTPayload) => string | undefined;
+  /**
+   * Asked, once a token has verified, whether it has been revoked since: usually a lookup of its
+   * `jti` or its subject in a store. Only `false` lets the request through; any other answer is
+   * a 401. A check that throws leaves the token unjudged and answers 503.
+   */
+  revoked?: (claims: JWTPayload, c: Context<T>) => boolean | Promise<boolean>;
 }
 
 /**
@@ -251,7 +261,7 @@ export function jwtAuth<T extends AppTypes = AppTypes>(options: JwtAuthOptions<T
   if (typeof options?.verifier !== 'function') {
     throw new TypeError('jwtAuth needs a verifier function');
   }
-  for (const name of ['token', 'subject'] as const) {
+  for (const name of ['token', 'subject', 'revoked'] as const) {
     if (options[name] !== undefined && typeof options[name] !== 'function') {
       throw new TypeError(`jwtAuth ${name} must be a function`);
     }
@@ -260,7 +270,8 @@ export function jwtAuth<T extends AppTypes = AppTypes>(options: JwtAuthOptions<T
     unauthorized({ ...options.challenge, error: 'invalid_token' }, 'Invalid token');
   return async (c, next) => {
     // Each callback fails closed. A token reader or subject picker that throws leaves the caller
-    // unauthenticated (401); a verifier that cannot be resolved leaves the token unjudged (503).
+    // unauthenticated (401); a verifier that cannot be resolved, or a revocation check that
+    // throws, leaves the token unjudged (503).
     let token: unknown;
     try {
       token = options.token ? options.token(c) : bearerToken(c.req);
@@ -283,6 +294,16 @@ export function jwtAuth<T extends AppTypes = AppTypes>(options: JwtAuthOptions<T
       throw new HttpError(503, { detail: 'Token verification is unavailable' });
     }
     const claims = await verify(token);
+    if (options.revoked) {
+      let revoked: unknown;
+      try {
+        revoked = await options.revoked(claims, c);
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(503, { detail: 'Token verification is unavailable', cause: error });
+      }
+      if (revoked !== false) throw invalid();
+    }
     let subject: unknown;
     try {
       subject = options.subject ? options.subject(claims) : claims.sub;

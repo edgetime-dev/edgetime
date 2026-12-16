@@ -1,11 +1,25 @@
 export {
+  type IdempotencyOptions,
+  type IdempotencyRecord,
+  type IdempotencyStore,
+  idempotency,
+  type MemoryIdempotencyStoreOptions,
+  memoryIdempotencyStore,
+  type StoredResponse,
+} from './idempotency.ts';
+export {
   type AccessLogger,
   type AccessLogOptions,
   accessLog,
+  parseTraceparent,
   type RequestIdOptions,
   requestId,
+  type TraceContext,
+  type TraceContextOptions,
+  traceContext,
 } from './observe.ts';
 export {
+  addressKey,
   clientAddress,
   type EnforceRateLimitOptions,
   enforceRateLimit,

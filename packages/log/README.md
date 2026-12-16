@@ -22,6 +22,7 @@ requestLog.error('charge failed', { error });
 | `base` | none | Fields added to every record. |
 | `redact` | `DEFAULT_REDACT` | Words that mark a field as sensitive. A field whose name contains one has its value replaced with `[redacted]`, at any depth. |
 | `scrub` | `true` | Also replaces secrets found inside string values and the message with `[redacted]`; see below. |
+| `scrubPatterns` | none | Up to 16 further patterns for secrets inside values, such as `/\bsk_live_[A-Za-z0-9]{16,}/`. Each match is replaced with `[redacted]`. They apply while `scrub` is on, to about the first 8 KiB of each string, which is all a record keeps. |
 | `sink` | console | Receives each record. The default writes a JSON line with the `console` method for the level. It may be async; a rejection is ignored. |
 
 `DEFAULT_REDACT` is `authorization`, `cookie`, `password`, `passwd`, `secret`, `token`, `apikey`,

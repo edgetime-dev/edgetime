@@ -149,6 +149,31 @@ function quiet<R>(call: () => R): R | undefined {
   }
 }
 
+/** `Error`, with the stack-trace limit that V8 and JavaScriptCore expose on it. */
+const TracedError = Error as ErrorConstructor & { stackTraceLimit?: number | undefined };
+
+/**
+ * Builds an error without recording a stack trace. The error handler wraps every failure it did
+ * not create, a 404 included, in an {@link HttpError} that only shapes the response: the trace
+ * worth having is the original's, which is kept as the cause, and recording another would make
+ * each miss several times dearer.
+ */
+function untraced<T>(build: () => T): T {
+  const { stackTraceLimit } = TracedError;
+  if (typeof stackTraceLimit !== 'number') return build();
+  try {
+    TracedError.stackTraceLimit = 0;
+  } catch {
+    // A runtime that froze it keeps its traces.
+    return build();
+  }
+  try {
+    return build();
+  } finally {
+    TracedError.stackTraceLimit = stackTraceLimit;
+  }
+}
+
 const FOREIGN_HEADERS = ['allow', 'retry-after', 'www-authenticate'];
 
 /**
@@ -227,7 +252,8 @@ export function errorHandler<C = unknown>(
         const headers = safeHeaders(shaped.headers);
         if (headers) init.headers = headers;
       }
-      http = new HttpError(known ? (shaped.status as number) : unexpected, init);
+      const status = known ? (shaped.status as number) : unexpected;
+      http = untraced(() => new HttpError(status, init));
     }
     if (http.status >= 500) attempt(() => options.report?.(error, c));
     const problem = { ...extra, ...http.toProblem() };

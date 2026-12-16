@@ -9,11 +9,14 @@ import {
   cors,
   enforceRateLimit,
   memoryRateLimiter,
+  parseTraceparent,
   type RateLimiter,
   rateLimit,
   requestId,
   sameOrigin,
   secureHeaders,
+  type TraceContext,
+  traceContext,
 } from '../src/index.ts';
 
 const send = (router: Router<never>, path: string, init?: RequestInit, env?: unknown) =>
@@ -269,4 +272,71 @@ test('a failing access-log field callback does not fail the request', async () =
   assert.equal((await send(app as never, '/')).status, 200);
   assert.ok(records[0]?.fieldsError instanceof Error);
   assert.throws(() => bodyLimit(Number.NaN), RangeError);
+});
+
+test('traceContext starts a trace, and continues an inbound one only when told to', async () => {
+  const parent = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+  const headers = { traceparent: parent, tracestate: 'vendor=value' };
+  const build = (trustInbound?: boolean) =>
+    new Router<{ vars: { trace: TraceContext } }>()
+      .use(traceContext(trustInbound === undefined ? {} : { trustInbound }))
+      .get('/', (c) => c.json(c.get('trace')));
+
+  const fresh = (await (await send(build() as never, '/', { headers })).json()) as TraceContext;
+  assert.match(fresh.traceId, /^[0-9a-f]{32}$/);
+  assert.notEqual(fresh.traceId, '0af7651916cd43dd8448eb211c80319c');
+  assert.equal(fresh.parentId, undefined);
+  assert.equal(fresh.tracestate, undefined);
+  assert.equal(fresh.sampled, false);
+  assert.equal(fresh.traceparent, `00-${fresh.traceId}-${fresh.spanId}-00`);
+
+  const trusting = build(true) as never;
+  const joined = (await (await send(trusting, '/', { headers })).json()) as TraceContext;
+  assert.equal(joined.traceId, '0af7651916cd43dd8448eb211c80319c');
+  assert.equal(joined.parentId, 'b7ad6b7169203331');
+  assert.equal(joined.sampled, true);
+  assert.equal(joined.tracestate, 'vendor=value');
+  assert.match(joined.spanId, /^[0-9a-f]{16}$/);
+  assert.notEqual(joined.spanId, 'b7ad6b7169203331');
+  assert.equal(joined.traceparent, `00-${joined.traceId}-${joined.spanId}-01`);
+  // An invalid header starts a new trace, and its state is not carried into it.
+  const bad = (await (
+    await send(trusting, '/', { headers: { traceparent: 'nonsense', tracestate: 'vendor=value' } })
+  ).json()) as TraceContext;
+  assert.equal(bad.parentId, undefined);
+  assert.equal(bad.tracestate, undefined);
+  assert.throws(() => traceContext({ trustInbound: 'yes' as never }), TypeError);
+
+  for (const invalid of [
+    null,
+    '',
+    '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331',
+    '00-00000000000000000000000000000000-b7ad6b7169203331-01',
+    '00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01',
+    'ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+    '00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01',
+    '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra',
+    `${parent}${' '.repeat(600)}`,
+  ]) {
+    assert.equal(parseTraceparent(invalid), undefined, String(invalid));
+  }
+  // A later version may carry more fields.
+  assert.deepEqual(parseTraceparent(`01${parent.slice(2)}-extra`), {
+    traceId: '0af7651916cd43dd8448eb211c80319c',
+    parentId: 'b7ad6b7169203331',
+    sampled: true,
+  });
+
+  // The access log picks the trace ID up.
+  const records: Record<string, unknown>[] = [];
+  const logger = {
+    info: (_m: string, f?: Record<string, unknown>) => void records.push(f ?? {}),
+    warn() {},
+    error() {},
+  };
+  const logged = new Router()
+    .use(traceContext(), accessLog({ logger }))
+    .get('/', (c) => c.text('ok'));
+  await send(logged as never, '/');
+  assert.match(String(records[0]?.traceId), /^[0-9a-f]{32}$/);
 });

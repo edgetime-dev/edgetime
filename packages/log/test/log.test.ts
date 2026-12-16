@@ -178,12 +178,49 @@ test('secrets inside values and the message are scrubbed', () => {
 });
 
 test('scrubbing stays linear on adversarial input', () => {
-  for (const unit of ['Bearer ', 'http://', 'https://a@', 'eyJaaaa.', 'Basic a']) {
-    const text = unit.repeat(10_000);
+  for (const unit of [
+    'Bearer ',
+    'http://',
+    'https://a@',
+    'eyJaaaa.',
+    'eyJaaaa-',
+    'eyJaaaa.bbbb-',
+    '-eyJ',
+    'Basic a',
+  ]) {
+    const text = unit.repeat(25_000);
     const started = performance.now();
     scrubSecrets(text);
     assert.ok(performance.now() - started < 200, unit);
   }
+});
+
+test('a token is found wherever it starts in a run of token characters', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl';
+  assert.equal(scrubSecrets(`id-${jwt} done`), 'id-[redacted] done');
+  assert.equal(scrubSecrets(`a-b-${jwt}`), 'a-b-[redacted]');
+  assert.equal(scrubSecrets(`eyJxx-${jwt}`), '[redacted]');
+  assert.equal(scrubSecrets(`first.${jwt}`), 'first.[redacted]');
+  assert.equal(scrubSecrets(`x=${jwt}&y=${jwt}`), 'x=[redacted]&y=[redacted]');
+  // Not at the start of a word, so not a token, as before.
+  assert.equal(scrubSecrets(`key_${jwt.slice(0, 20)}`), `key_${jwt.slice(0, 20)}`);
+});
+
+test('a long name is judged but not remembered', () => {
+  const { logger, records } = capture();
+  const before = process.memoryUsage().heapUsed;
+  for (let i = 0; i < 300; i++) {
+    logger.info('x', {
+      pair: [`${i}`.padEnd(1_000_000, 'n'), 'v'],
+      entry: { name: `${i}`.padEnd(1_000_000, 'n'), value: 1 },
+    });
+    records.length = 0;
+  }
+  logger.info('x', { pair: [`password${'n'.repeat(1000)}`, 'hunter2'] });
+  assert.deepEqual((records[0]?.pair as unknown[] | undefined)?.[1], '[redacted]');
+  (globalThis as { gc?: () => void }).gc?.();
+  // 600 MB of names went through; remembering them would have kept all of it.
+  assert.ok(process.memoryUsage().heapUsed - before < 300_000_000);
 });
 
 test('bound fields are copied when the logger is made', () => {
@@ -204,4 +241,36 @@ test('redaction stays right past the remembered names', () => {
   assert.equal(last?.token1499, '[redacted]');
   logger.info('again', { token0: 'secret', field0: 2 });
   assert.equal(records.at(-1)?.token0, '[redacted]');
+});
+
+test('scrubPatterns redact secrets of the application inside values', () => {
+  const key = /\bsk_live_[A-Za-z0-9]{8,}/;
+  const { logger, records } = capture({ scrubPatterns: [key, /card \d{4}/i] });
+  logger.info('charged with sk_live_abcdefgh1234 twice: sk_live_zzzzzzzz9999', {
+    note: 'Card 4242 on file',
+    nested: { list: ['sk_live_abcdefgh1234'] },
+  });
+  assert.equal(records[0]?.message, 'charged with [redacted] twice: [redacted]');
+  assert.equal(records[0]?.note, '[redacted] on file');
+  assert.deepEqual(records[0]?.nested, { list: ['[redacted]'] });
+  // The caller's pattern is copied, so its own state is left alone.
+  assert.equal(key.lastIndex, 0);
+  assert.equal(key.global, false);
+
+  // A secret that straddles the point where a long string is cut is still found whole.
+  const long = `${'a'.repeat(8185)} sk_live_abcdefgh1234 tail`;
+  logger.info('x', { long });
+  assert.ok(!String(records[1]?.long).includes('sk_live'));
+
+  // With scrubbing off, nothing inside a value is touched.
+  const off = capture({ scrub: false, scrubPatterns: [key] });
+  off.logger.info('sk_live_abcdefgh1234');
+  assert.equal(off.records[0]?.message, 'sk_live_abcdefgh1234');
+
+  assert.throws(() => createLogger({ scrubPatterns: ['sk_live' as never] }), TypeError);
+  assert.throws(() => createLogger({ scrubPatterns: 'sk_live' as never }), TypeError);
+  assert.throws(
+    () => createLogger({ scrubPatterns: Array.from({ length: 17 }, () => /x/) }),
+    TypeError,
+  );
 });

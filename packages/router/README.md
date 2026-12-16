@@ -36,10 +36,14 @@ the list first and pass only functions.
   matching, so `/%61dmin` is `/admin` to routes and to prefix middleware. An encoded slash (`%2F`)
   stays inside its segment and never matches a `/` in a pattern. A `%` that does not start a valid
   escape is treated as a literal percent sign.
+- A request path that still has a `.` or `..` segment is answered `404`. URL parsers resolve
+  those segments, so most runtimes never deliver one; a runtime that passes the request target
+  through as sent could otherwise let `/public/../admin` match a route under `/public`.
 - Registered paths and prefixes are spelled the same way, so `get('/café')` matches a request that
   arrives as `/caf%C3%A9`, and `get('/a{b}')` one that arrives as `/a%7Bb%7D`. A path containing `?`, `#` or a backslash is refused at registration.
 - Parameter values are decoded. By default a request is answered `404` when decoding would give
-  a `:name` value containing `/`, any value with a `.` or `..` segment, a backslash or a NUL, so
+  a `:name` value containing `/` or any value with a `.` or `..` segment, and whenever a value
+  holds a backslash or a NUL, so
   `/files/..%2Fsecret` cannot reach a `:name` used as a key. `new Router({ strictParams: false })`
   passes such values through, for routes whose parameters carry encoded slashes; validate them
   yourself. The setting of the router serving the request applies, including to mounted routes.

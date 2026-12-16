@@ -22,6 +22,11 @@ export interface ListenerOptions<E> {
   origin?: string;
   /** Called when the handler throws, a response cannot be sent, or background work fails. */
   onError?: (error: unknown) => void;
+  /**
+   * Milliseconds `waitUntil` work may take. Work still running then is reported to `onError`
+   * and no longer waited for by a shutdown; it is not stopped. Defaults to no limit.
+   */
+  backgroundTimeout?: number;
 }
 
 const HOST = /^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
@@ -373,9 +378,12 @@ class DrainTracker {
   #waiters = new Set<() => void>();
   #draining = false;
   #report: (error: unknown) => void;
+  /** How long background work is waited for, in milliseconds; `undefined` for no limit. */
+  #backgroundTimeout: number | undefined;
 
-  constructor(report: (error: unknown) => void) {
+  constructor(report: (error: unknown) => void, backgroundTimeout?: number) {
     this.#report = report;
+    this.#backgroundTimeout = backgroundTimeout;
   }
 
   get draining(): boolean {
@@ -396,12 +404,25 @@ class DrainTracker {
   }
 
   waitUntil(promise: Promise<unknown>): void {
-    const tracked = Promise.resolve(promise)
-      .catch(this.#report)
-      .finally(() => {
-        this.#pending.delete(tracked);
-        this.#settle();
+    let work = Promise.resolve(promise);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = this.#backgroundTimeout;
+    if (limit !== undefined) {
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Background work did not finish in ${limit} ms`)),
+          limit,
+        );
+        // The deadline alone must not keep the process running.
+        timer.unref();
       });
+      work = Promise.race([work, late]);
+    }
+    const tracked = work.catch(this.#report).finally(() => {
+      clearTimeout(timer);
+      this.#pending.delete(tracked);
+      this.#settle();
+    });
     this.#pending.add(tracked);
   }
 
@@ -448,7 +469,9 @@ export function createListener<E>(handler: FetchHandler<E>, options: ListenerOpt
       // Nothing more useful can be done with it.
     }
   };
-  const tracker = new DrainTracker(report);
+  const { backgroundTimeout } = options;
+  if (backgroundTimeout !== undefined) assertWait('backgroundTimeout', backgroundTimeout, false);
+  const tracker = new DrainTracker(report, backgroundTimeout);
   const ctx: NodeContext = { waitUntil: (promise) => tracker.waitUntil(promise) };
 
   const origin = options.origin === undefined ? undefined : publicOrigin(options.origin);
@@ -517,6 +540,15 @@ export interface ServeOptions<E> extends ListenerOptions<E> {
   keepAliveTimeout?: number;
   /** Largest request header block, in bytes. Defaults to Node's 16 KiB. */
   maxHeaderSize?: number;
+  /**
+   * Milliseconds a connection may go without sending or receiving anything before it is closed,
+   * which frees one held open by a client that has stopped reading its response. It also ends
+   * a request whose handler is silent for that long, so set it above the slowest one. Defaults
+   * to 0, which is no limit.
+   */
+  socketTimeout?: number;
+  /** The most connections open at once; further ones are refused. Defaults to no limit. */
+  maxConnections?: number;
 }
 
 /** A listening server that can shut down without cutting off requests. */
@@ -548,9 +580,16 @@ export function serve<E>(
     }
     settings.maxHeaderSize = size;
   }
+  const { socketTimeout, maxConnections } = options;
+  if (socketTimeout !== undefined) assertWait('socketTimeout', socketTimeout, true);
+  if (maxConnections !== undefined && !(Number.isInteger(maxConnections) && maxConnections >= 1)) {
+    throw new RangeError('maxConnections must be a whole number, 1 or more');
+  }
   const listener = createListener(handler, options);
   const server = createServer(settings, listener) as ServedServer;
   if (settings.keepAliveTimeout !== undefined) server.keepAliveTimeout = settings.keepAliveTimeout;
+  if (socketTimeout !== undefined) server.timeout = socketTimeout;
+  if (maxConnections !== undefined) server.maxConnections = maxConnections;
   server.shutdown = async ({ timeout = 10_000 } = {}) => {
     assertWait('Shutdown timeout', timeout, false);
     const closed = new Promise<void>((resolve) => {

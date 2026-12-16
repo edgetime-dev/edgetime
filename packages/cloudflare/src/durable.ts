@@ -107,3 +107,103 @@ export function durableRateLimiter(
     limit: async ({ key }) => namespace.getByName(scope + key).hit(options.limit, options.period),
   };
 }
+
+/**
+ * What {@link IdempotencyObject} keeps for one key. It has the shape of the record the
+ * idempotency middleware in `@edgetime/middleware` stores, described here by its members so this
+ * entry point depends on nothing outside the Workers runtime.
+ */
+export interface KeptRecord {
+  fingerprint: string;
+  done: boolean;
+  response?: { status: number; headers: [name: string, value: string][]; body: string };
+}
+
+interface Kept {
+  record: KeptRecord;
+  /** When the record expires, in Unix milliseconds. */
+  until: number;
+}
+
+/** A day more than a year, the longest an idempotency record is kept. */
+const MAX_KEEP_SECONDS = 367 * 24 * 60 * 60;
+
+function assertKeep(seconds: number): void {
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_KEEP_SECONDS) {
+    throw new RangeError('Idempotency ttl must be a whole number of seconds, from 1 to a year');
+  }
+}
+
+/**
+ * Holds the idempotency record for one key, so every request with that key is decided in one
+ * place worldwide. A Durable Object runs one call at a time and its storage calls here are
+ * synchronous, so `begin` is atomic: of two requests that arrive together, only one is told the
+ * key was free. Storage is cleared by an alarm once the record expires.
+ *
+ * Export the class from the Worker entry and bind it with SQLite storage.
+ */
+export class IdempotencyObject extends DurableObject {
+  #kept(): Kept | undefined {
+    const kept = this.ctx.storage.kv.get<Kept>('record');
+    return kept && Date.now() < kept.until ? kept : undefined;
+  }
+
+  #keep(record: KeptRecord, seconds: number): void {
+    assertKeep(seconds);
+    const until = Date.now() + seconds * 1000;
+    this.ctx.storage.kv.put('record', { record, until });
+    // If the alarm cannot be set the record still expires by its time; the storage is cleared
+    // by a later alarm instead.
+    this.ctx.storage.setAlarm(until).catch(() => {});
+  }
+
+  begin(record: KeptRecord, ttlSeconds: number): KeptRecord | undefined {
+    const kept = this.#kept();
+    if (kept) return kept.record;
+    this.#keep(record, ttlSeconds);
+    return undefined;
+  }
+
+  complete(record: KeptRecord, ttlSeconds: number): void {
+    this.#keep(record, ttlSeconds);
+  }
+
+  async release(): Promise<void> {
+    await this.ctx.storage.deleteAll();
+  }
+
+  override async alarm(): Promise<void> {
+    // An alarm left over from an earlier, shorter record must not clear the current one.
+    const kept = this.ctx.storage.kv.get<Kept>('record');
+    if (kept && Date.now() < kept.until) {
+      await this.ctx.storage.setAlarm(kept.until);
+      return;
+    }
+    await this.ctx.storage.deleteAll();
+  }
+}
+
+/**
+ * Adapts an {@link IdempotencyObject} namespace to the store the `idempotency()` middleware in
+ * `@edgetime/middleware` takes, with one object per key. Keys the middleware passes are digests,
+ * so they are safe to use as object names.
+ */
+export function durableIdempotencyStore(namespace: DurableObjectNamespace<IdempotencyObject>): {
+  begin(key: string, record: KeptRecord, ttlSeconds: number): Promise<KeptRecord | undefined>;
+  complete(key: string, record: KeptRecord, ttlSeconds: number): Promise<void>;
+  release(key: string): Promise<void>;
+} {
+  if (typeof namespace?.getByName !== 'function') {
+    throw new TypeError('durableIdempotencyStore needs a Durable Object namespace');
+  }
+  return {
+    begin: async (key, record, ttlSeconds) =>
+      (await namespace.getByName(key).begin(record, ttlSeconds)) as KeptRecord | undefined,
+    complete: async (key, record, ttlSeconds) => {
+      await namespace.getByName(key).complete(record, ttlSeconds);
+    },
+    release: async (key) => {
+      await namespace.getByName(key).release();
+    },
+  };
+}

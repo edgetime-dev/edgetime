@@ -7,7 +7,7 @@
     "url": "git+https://github.com/edgetime-dev/edgetime.git",
     "directory": "packages/cloudflare"
   },
-  "description": "Adapters and patterns for Cloudflare: queue consumers, Cache API read-through, Turnstile, Access tokens and a strict Durable Object rate limiter.",
+  "description": "Adapters and patterns for Cloudflare: queue consumers, Cache API read-through, Turnstile, Access tokens, and a strict rate limiter and idempotency store as Durable Objects.",
   "type": "module",
   "sideEffects": false,
   "exports": {

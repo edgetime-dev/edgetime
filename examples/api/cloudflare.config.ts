@@ -20,6 +20,8 @@ export default defineConfig({
     exports: {
       // One SQLite-backed object per rate-limit key; see @edgetime/cloudflare/durable.
       StrictLimiter: { type: 'durable-object', storage: 'sqlite' },
+      // One SQLite-backed object per idempotency key; see @edgetime/cloudflare/durable.
+      Idempotency: { type: 'durable-object', storage: 'sqlite' },
     },
     env: {
       // Approximate, per-location limit applied to every request.

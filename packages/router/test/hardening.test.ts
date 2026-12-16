@@ -119,3 +119,49 @@ test('replaceRequest swaps the request only for one with the same method and URL
   );
   assert.equal(await response.text(), 'replaced');
 });
+
+test('a path that still has a dot segment matches no route', async () => {
+  const seen: string[] = [];
+  const app = new Router()
+    .use((c, next) => {
+      seen.push(c.path);
+      return next();
+    })
+    .use('/admin', (c) => c.text('guarded', 401))
+    .get('/admin/secret', (c) => c.text('secret'))
+    .get('/public/*', (c) => c.text(c.params['*']))
+    .get('/files/:name', (c) => c.text(c.params.name))
+    .get('/.well-known/:name', (c) => c.text(c.params.name))
+    .get('/a/.../b', (c) => c.text('dots'))
+    .all('/*', (c) => c.text('catch-all'));
+  // A URL parser resolves these before the router sees them; some runtimes pass them through.
+  const raw = (path: string, method = 'GET') =>
+    app.fetch({ url: `http://x${path}`, method, headers: new Headers() } as Request);
+  for (const path of [
+    '/public/../admin/secret',
+    '/public/%2e%2e/admin/secret',
+    '/public/.%2E/admin/secret',
+    '/public/x/./y',
+    '/files/..',
+    '/files/%2e',
+    '/files/%2E%2E/',
+    '/..',
+    '/.',
+    '/./admin/secret',
+  ]) {
+    assert.equal((await raw(path)).status, 404, path);
+    assert.equal((await raw(path, 'OPTIONS')).status, 404, path);
+  }
+  // Global middleware still wraps the refusal.
+  assert.ok(seen.includes('/public/../admin/secret'));
+  // Dots that are not a whole segment are ordinary characters.
+  assert.equal(await (await raw('/.well-known/security.txt')).text(), 'security.txt');
+  assert.equal(await (await raw('/files/..a')).text(), '..a');
+  assert.equal(await (await raw('/files/a..')).text(), 'a..');
+  assert.equal(await (await raw('/files/...')).text(), '...');
+  assert.equal(await (await raw('/a/.../b')).text(), 'dots');
+  assert.equal(await (await raw('/public/.hidden/.x')).text(), '.hidden/.x');
+  // A backslash that arrives undecoded is refused in a parameter all the same.
+  assert.equal((await raw('/files/a\\b')).status, 404);
+  assert.equal((await raw('/public/a\\b')).status, 404);
+});
