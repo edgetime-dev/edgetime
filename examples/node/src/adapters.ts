@@ -1,5 +1,5 @@
 import { flag, required } from '@edgetime/config';
-import { clientAddress, memoryRateLimiter } from '@edgetime/middleware';
+import { clientAddress, memoryIdempotencyStore, memoryRateLimiter } from '@edgetime/middleware';
 import type { AppEnv, FileStore } from '../../api/src/app.ts';
 
 /** An object store held in process memory, standing in for a bucket. */
@@ -34,6 +34,7 @@ export function dependencies(vars: Record<string, string | undefined>): AppEnv {
       vars.CLIENT_ADDRESS_HEADER ? clientAddress(request, vars.CLIENT_ADDRESS_HEADER) : 'unknown',
     apiLimit: memoryRateLimiter({ limit: 300, period: 60 }),
     files: memoryFileStore(),
+    idempotency: memoryIdempotencyStore(),
     ...(flag(vars.REPLICA_ENABLED) ? { filesReplica: memoryFileStore() } : {}),
     ...(flag(vars.STRICT_LIMIT_ENABLED)
       ? { reportLimit: memoryRateLimiter({ limit: 5, period: 60 }) }

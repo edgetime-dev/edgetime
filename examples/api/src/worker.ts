@@ -1,13 +1,16 @@
 import { exports } from 'cloudflare:workers';
 import { connectingIp } from '@edgetime/cloudflare';
-import { durableRateLimiter } from '@edgetime/cloudflare/durable';
+import { durableIdempotencyStore, durableRateLimiter } from '@edgetime/cloudflare/durable';
 import { flag, required } from '@edgetime/config';
 import { memoryRateLimiter, withFallback } from '@edgetime/middleware';
 import { perEnv } from '@edgetime/router';
 import { type AppEnv, app } from './app.ts';
 
 // The class behind the `StrictLimiter` export in cloudflare.config.ts.
-export { RateLimiterObject as StrictLimiter } from '@edgetime/cloudflare/durable';
+export {
+  IdempotencyObject as Idempotency,
+  RateLimiterObject as StrictLimiter,
+} from '@edgetime/cloudflare/durable';
 
 /**
  * The composition root for Workers: it turns Cloudflare bindings and deployment flags into the
@@ -26,6 +29,7 @@ const dependencies = perEnv((env: Env): AppEnv => {
     // If the binding fails, each isolate keeps a rough limit of its own until it recovers.
     apiLimit: withFallback(env.API_LIMIT, memoryRateLimiter({ limit: 300, period: 60 })),
     files: env.FILES,
+    idempotency: durableIdempotencyStore(exports.Idempotency),
     ...(replica ? { filesReplica: replica } : {}),
     ...(flag(env.STRICT_LIMIT_ENABLED)
       ? { reportLimit: durableRateLimiter(exports.StrictLimiter, { limit: 5, period: 60 }) }

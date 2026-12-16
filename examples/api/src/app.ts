@@ -12,11 +12,15 @@ import { createLogger } from '@edgetime/log';
 import {
   accessLog,
   bodyLimit,
+  type IdempotencyStore,
+  idempotency,
   type RateLimiter,
   rateLimit,
   requestId,
   sameOrigin,
   secureHeaders,
+  type TraceContext,
+  traceContext,
 } from '@edgetime/middleware';
 import { firstAvailable, writeAll } from '@edgetime/resilience';
 import { type Extension, perEnv, Router } from '@edgetime/router';
@@ -39,6 +43,8 @@ export interface AppEnv {
   files: FileStore;
   /** A second store that receives every write and serves reads the first cannot. */
   filesReplica?: FileStore;
+  /** Where idempotency records are kept, so a retried report is not created twice. */
+  idempotency: IdempotencyStore;
 }
 
 /** An object store, reduced to what the file routes use. */
@@ -54,7 +60,7 @@ interface AppContext {
 type App = {
   env: AppEnv;
   ctx: AppContext;
-  vars: { requestId: string; auth: AuthInfo };
+  vars: { requestId: string; auth: AuthInfo; trace: TraceContext };
 };
 
 const log = createLogger({ base: { service: 'example-api' } });
@@ -107,6 +113,12 @@ const v1 = new Router<App>()
       onLimiterError: 'reject',
       onError: (error) => log.error('report limiter failed', { error }),
     }),
+    // A client that retries after a lost response gets the same report back, not a second one.
+    idempotency<App>({
+      store: (c) => c.env.idempotency,
+      scope: (c) => c.get('auth').subject,
+      onError: (error) => log.error('idempotency record failed', { error }),
+    }),
     async (c) => {
       const input = await parseJson(c.req, reportInput, { limit: 16 * 1024 });
       return c.json({ id: crypto.randomUUID(), title: input.title }, 201);
@@ -151,7 +163,7 @@ const health: Extension<{ vars: { requestId: string } }> = (router) => {
 };
 
 export const app: Router<App> = new Router<App>()
-  .use(requestId(), accessLog({ logger: log }), secureHeaders())
+  .use(requestId(), traceContext(), accessLog({ logger: log }), secureHeaders())
   // The limit covers the API only, so no client can make health probes fail. A deployment that
   // has no limiter answers 503 instead of serving the API unlimited. A limiter that fails at
   // run time lets requests through: this general limit protects capacity, not secrets, and the

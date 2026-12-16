@@ -1,6 +1,6 @@
 import { evictDurableObject, runDurableObjectAlarm } from 'cloudflare:test';
 import { env, exports } from 'cloudflare:workers';
-import { durableRateLimiter } from '@edgetime/cloudflare/durable';
+import { durableIdempotencyStore, durableRateLimiter } from '@edgetime/cloudflare/durable';
 import { SignJWT } from 'jose';
 import { describe, expect, it } from 'vitest';
 
@@ -82,6 +82,77 @@ describe('example API in workerd', () => {
     const created = await post(writer, { title: 'Quarterly' });
     expect(created.status).toBe(201);
     expect((await created.json<{ title: string }>()).title).toBe('Quarterly');
+  });
+
+  it('creates a report once however often it is retried with one key', async () => {
+    const bearer = await token({ sub: 'u5', scope: 'reports:write' });
+    const post = (key: string, title: string) =>
+      worker.fetch(
+        request('/v1/reports', {
+          method: 'POST',
+          bearer,
+          body: JSON.stringify({ title }),
+          headers: { 'content-type': 'application/json', 'idempotency-key': key },
+        }),
+      );
+    const first = await post('retry-1', 'Once');
+    expect(first.status).toBe(201);
+    const { id } = await first.json<{ id: string }>();
+
+    const again = await post('retry-1', 'Once');
+    expect(again.status).toBe(201);
+    expect(again.headers.get('idempotent-replayed')).toBe('true');
+    expect((await again.json<{ id: string }>()).id).toBe(id);
+    // Replayed through the same middleware, so it still carries this request's own ID.
+    expect(again.headers.get('x-request-id')).not.toBe(first.headers.get('x-request-id'));
+
+    expect((await post('retry-1', 'Different')).status).toBe(422);
+    const other = await post('retry-2', 'Once');
+    expect((await other.json<{ id: string }>()).id).not.toBe(id);
+
+    // Two requests with one key at the same moment: one runs, the other is told to wait or gets
+    // its answer, and only one report exists.
+    const [a, b] = await Promise.all([post('race-1', 'Race'), post('race-1', 'Race')]);
+    const statuses = [a.status, b.status].sort();
+    expect(statuses[0]).toBe(201);
+    expect([201, 409]).toContain(statuses[1]);
+    if (statuses[1] === 201) {
+      expect((await a.json<{ id: string }>()).id).toBe((await b.json<{ id: string }>()).id);
+    }
+  });
+
+  it('keeps an idempotency record until it expires, then clears it', async () => {
+    const store = durableIdempotencyStore(exports.Idempotency);
+    const record = { fingerprint: 'f', done: false };
+    expect(await store.begin('k-1', record, 60)).toBeUndefined();
+    expect(await store.begin('k-1', { fingerprint: 'g', done: false }, 60)).toEqual(record);
+    await store.complete('k-1', { fingerprint: 'f', done: true }, 60);
+    expect((await store.begin('k-1', record, 60))?.done).toBe(true);
+    await store.release('k-1');
+    expect(await store.begin('k-1', record, 60)).toBeUndefined();
+
+    // The record lives in storage, and its alarm clears it only once it has expired.
+    const object = exports.Idempotency.getByName('k-1');
+    await evictDurableObject(object);
+    expect(await store.begin('k-1', record, 60)).toEqual(record);
+    expect(await runDurableObjectAlarm(object)).toBe(true);
+    expect(await store.begin('k-1', record, 60)).toEqual(record);
+
+    const brief = exports.Idempotency.getByName('k-2');
+    expect(await brief.begin(record, 1)).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await runDurableObjectAlarm(brief);
+    expect(await brief.begin(record, 60)).toBeUndefined();
+    const fresh = exports.Idempotency.getByName('k-3');
+    let thrown: unknown;
+    try {
+      await fresh.begin(record, 0);
+    } catch (error) {
+      thrown = error;
+    }
+    // Awaited directly: an RPC promise is not a plain promise, and `expect().rejects` misreads it.
+    expect(thrown).toBeInstanceOf(RangeError);
+    expect(() => durableIdempotencyStore(undefined as never)).toThrow(TypeError);
   });
 
   it('stores files in both buckets and reads from the replica when the first has no copy', async () => {

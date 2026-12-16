@@ -140,6 +140,33 @@ Counts are kept per key and per `limit` and `period`, so two limiters on one nam
 share a count when their keys coincide. Changing a limiter's settings starts its counts afresh.
 `period` is from 0.001 seconds to 366 days; anything else throws.
 
+## Idempotency store
+
+`@edgetime/cloudflare/durable` also exports `IdempotencyObject`, a Durable Object that holds the
+record for one idempotency key, and `durableIdempotencyStore(namespace)`, which adapts it to the
+store the `idempotency()` middleware in `@edgetime/middleware` takes. A Durable Object runs one
+call at a time, so of two requests that arrive together with one key only one runs. Workers KV is
+eventually consistent and cannot give that guarantee.
+
+```ts
+import { durableIdempotencyStore } from '@edgetime/cloudflare/durable';
+import { idempotency } from '@edgetime/middleware';
+
+export { IdempotencyObject } from '@edgetime/cloudflare/durable';
+
+router.post(
+  '/orders',
+  idempotency<App>({
+    store: (c) => durableIdempotencyStore(c.env.IDEMPOTENCY),
+    scope: (c) => c.get('auth').subject,
+  }),
+  createOrder,
+);
+```
+
+Bind the class with SQLite storage. Each record is cleared by an alarm once it expires, so keys
+that are no longer used cost nothing.
+
 Export the class from the Worker entry and declare it with SQLite storage:
 
 ```ts

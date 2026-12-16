@@ -16,7 +16,7 @@ Workers, Node, Deno and Bun. Each package solves one problem and can be used wit
 | `@edgetime/auth/jwt`, `@edgetime/auth/session` | JWT verification, encrypted cookie sessions | [jose](https://github.com/panva/jose) |
 | [`@edgetime/cloudflare`](packages/cloudflare) | Queue consumers, Cache API read-through, Turnstile verification | `@edgetime/resilience` |
 | `@edgetime/cloudflare/access` | Cloudflare Access token verification | jose, through `@edgetime/auth/jwt` |
-| `@edgetime/cloudflare/durable` | Strict rate limiter as a Durable Object | none (Workers only) |
+| `@edgetime/cloudflare/durable` | Strict rate limiter and idempotency store as Durable Objects | none (Workers only) |
 | [`@edgetime/node`](packages/node) | Serves a fetch handler on Node's HTTP server | none (Node only) |
 
 Each package has its own README with the full API. `pnpm size` prints the bundled size of every
