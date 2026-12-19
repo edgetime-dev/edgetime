@@ -283,6 +283,36 @@ async function writeBody(
 /** How much of an unread request body is read and thrown away to keep a connection usable. */
 const MAX_DISCARD = 1024 * 1024;
 
+/** How long a connection closed over an unread body is still read from; see `lingeringClose`. */
+const LINGER_MS = 2000;
+
+/**
+ * Closes a connection whose request body is still arriving, without losing the response. A socket
+ * destroyed while unread bytes sit in its receive buffer makes the kernel send a reset, and a
+ * reset can discard the response at the client before the client has read it: the client sees
+ * a dropped connection instead of, say, a 413. So the socket is half-closed, which tells the
+ * client nothing more is coming, and what the client still sends is read and dropped until it
+ * closes its side or {@link LINGER_MS} pass. Only then is the socket destroyed.
+ */
+function lingeringClose(incoming: IncomingMessage, reader?: ReadableStreamDefaultReader): void {
+  const { socket } = incoming;
+  if (socket.destroyed) return;
+  const timer = setTimeout(() => socket.destroy(), LINGER_MS);
+  // The deadline alone must not keep the process running.
+  timer.unref();
+  socket.once('close', () => clearTimeout(timer));
+  socket.end();
+  if (!reader) return;
+  // Read and dropped as it arrives, so nothing accumulates; the deadline bounds how long.
+  void (async () => {
+    try {
+      for (;;) if ((await reader.read()).done) return;
+    } catch {
+      // The socket was closed, which settles it as well.
+    }
+  })();
+}
+
 /**
  * Deals with a request body the handler did not read to the end. Left alone, the rest of it
  * blocks the next request on the same connection. Up to {@link MAX_DISCARD} bytes are read and
@@ -294,12 +324,9 @@ async function discardBody(request: Request, incoming: IncomingMessage): Promise
   if (incoming.httpVersionMajor >= 2) return;
   if (body === null || incoming.complete || incoming.destroyed) return;
   // Cancelling the body would stop the reading but leave the connection open and stuck, so the
-  // connection is closed instead.
-  const close = (): void => {
-    incoming.socket.destroy();
-  };
+  // connection is closed instead. A body the handler is still reading cannot be read here.
   if (body.locked) {
-    close();
+    lingeringClose(incoming);
     return;
   }
   const reader = body.getReader();
@@ -311,8 +338,9 @@ async function discardBody(request: Request, incoming: IncomingMessage): Promise
     }
   } catch {
     // The client went away, which settles it as well.
+    return;
   }
-  if (!incoming.complete) close();
+  if (!incoming.complete) lingeringClose(incoming, reader);
 }
 
 /**
